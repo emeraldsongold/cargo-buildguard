@@ -4,6 +4,7 @@ pub mod analyzer;
 pub mod baseline;
 pub mod cli;
 pub mod config;
+pub mod diff;
 pub mod discovery;
 pub mod model;
 pub mod output;
@@ -45,6 +46,12 @@ pub struct ScanOptions {
     pub scan_proc_macros: bool,
     /// Fail threshold override.
     pub fail_on: Option<Severity>,
+    /// Disable inline source suppressions.
+    pub no_inline_ignores: bool,
+    /// Older lockfile used for package delta filtering.
+    pub diff_lockfile: Option<PathBuf>,
+    /// Git ref used for package delta filtering.
+    pub diff_git: Option<String>,
     /// Baseline path.
     pub baseline: Option<PathBuf>,
     /// Write baseline path.
@@ -62,6 +69,9 @@ pub enum BuildguardError {
     /// Baseline error.
     #[error(transparent)]
     Baseline(#[from] baseline::BaselineError),
+    /// Diff lockfile error.
+    #[error("lockfile diff error: {0}")]
+    Diff(#[from] diff::DiffError),
     /// Output file error.
     #[error("cannot write {path}: {source}")]
     Io {
@@ -91,6 +101,37 @@ pub fn run_scan(options: &ScanOptions) -> Result<ScanReport, BuildguardError> {
         build_scripts: options.scan_build_scripts && cfg.policy.scan_build_scripts,
         proc_macros: options.scan_proc_macros && cfg.policy.scan_proc_macros,
     })?;
+    if !options.no_inline_ignores {
+        crate::analyzer::suppressions::apply(&mut d.findings);
+    }
+    let diff_filter = if options.diff_lockfile.is_some() || options.diff_git.is_some() {
+        let old = crate::diff::previous_packages(options, options.manifest_path.as_deref())?;
+        let current_path = options
+            .manifest_path
+            .as_deref()
+            .unwrap_or(std::path::Path::new("Cargo.toml"));
+        let current_lock = find_current_lockfile(current_path);
+        let current = crate::diff::read_packages(&current_lock)?;
+        let changed: std::collections::HashSet<_> = current.difference(&old).cloned().collect();
+        d.findings
+            .retain(|f| changed.contains(&(f.crate_name.clone(), f.crate_version.clone())));
+        d.packages
+            .retain(|p| changed.contains(&(p.name.clone(), p.version.clone())));
+        Some(format!(
+            "new or version-changed packages vs {} ({} package(s))",
+            if options.diff_git.is_some() {
+                options.diff_git.as_deref().unwrap_or("")
+            } else {
+                options
+                    .diff_lockfile
+                    .as_ref()
+                    .map_or("lockfile", |p| p.to_str().unwrap_or("lockfile"))
+            },
+            changed.len()
+        ))
+    } else {
+        None
+    };
     normalize_report_paths(&mut d, options);
     let mut findings = d.findings;
     findings.retain(|f| !cfg.policy.disabled_rules.iter().any(|r| r == &f.rule_id));
@@ -157,12 +198,28 @@ pub fn run_scan(options: &ScanOptions) -> Result<ScanReport, BuildguardError> {
     }
     Ok(ScanReport {
         schema_version: "1.0".into(),
+        diff_filter,
         tool_version: env!("CARGO_PKG_VERSION").into(),
         scanned_packages: d.packages,
         scanned_files: d.files,
         findings,
         summary,
     })
+}
+fn find_current_lockfile(manifest: &std::path::Path) -> PathBuf {
+    let mut dir = manifest
+        .parent()
+        .unwrap_or_else(|| std::path::Path::new("."));
+    loop {
+        let candidate = dir.join("Cargo.lock");
+        if candidate.is_file() {
+            return candidate;
+        }
+        let Some(parent) = dir.parent() else {
+            return candidate;
+        };
+        dir = parent;
+    }
 }
 fn normalize_report_paths(d: &mut discovery::Discovery, options: &ScanOptions) {
     let cargo_root = options

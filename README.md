@@ -36,11 +36,15 @@ Use `--manifest-path` to select a workspace manifest. `--path` scans a standalon
 | `--baseline <PATH>` | Suppress findings already recorded in a JSON baseline. |
 | `--write-baseline <PATH>` | Write active finding fingerprints to a JSON baseline. |
 | `--list-rules` | List rule IDs, default severities, and descriptions. |
+| `--explain <RULE_ID>` | Print threat context and remediation guidance for a rule. |
+| `--no-inline-ignores` | Disable source inline suppressions. |
+| `--diff-lockfile <PATH>` | Scan only packages new or version-changed since a lockfile. |
+| `--diff-git <GIT_REF>` | Compare against `Cargo.lock` at a git ref. |
 | `--color <auto\|always\|never>` | Control ANSI color for human output. `auto` respects `NO_COLOR`. |
 
 Exit codes are `0` when the scan completes without active findings at or above the threshold (or when the threshold is `none`), `1` when such findings exist, and `2` for CLI, config, metadata, or I/O errors.
 
-## Rules
+## Rule catalog
 
 | ID | Default severity | Detection |
 | --- | --- | --- |
@@ -56,6 +60,23 @@ Exit codes are `0` when the scan completes without active findings at or above t
 | BG010 | Medium | Cargo output directives that alter rustc arguments or environment. |
 | BG011 | Medium | Build or proc-macro dependencies associated with networking, execution, system discovery, or payload staging. |
 | BG012 | Low | Rust syntax that cannot be parsed, or files skipped because they exceed the size limit. |
+| BG013 | Critical | Bidirectional control and suspicious invisible Unicode characters. |
+| BG014 | Critical | Raw syscalls and executable-memory primitives. |
+| BG015 | High | Filesystem reads in proc macros; relative manifest reads are low. |
+
+
+## Inline suppressions and pull request scans
+
+Use a same-line directive or a directive on the immediately preceding physical line. The next-line form applies strictly to line `n + 1`; blank and attribute-only lines are not skipped. Rule IDs are case-insensitive, comma-separated, and `*` matches all rules. An optional `--` suffix records the review reason.
+
+```rust
+Command::new("protoc"); // buildguard:ignore BG001 -- invokes local protobuf compiler
+// buildguard:ignore-next-line BG001, BG005 -- generates bindings in custom dir
+fs::write(path, contents);
+// buildguard:ignore * -- audited build script
+```
+
+For pull requests, `--diff-lockfile old-Cargo.lock` compares package name/version pairs; `--diff-git BASE_REF` obtains the old lockfile from git. For example: `cargo buildguard --manifest-path Cargo.toml --diff-git origin/main --format markdown`. GitHub workflow annotations are available with `--format github`.
 
 ## Policy and baselines
 

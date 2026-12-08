@@ -17,14 +17,14 @@ pub struct RuleMeta {
     pub help_uri: &'static str,
 }
 /// All built-in rules in identifier order.
-pub const RULES: [RuleMeta; 12] = [
+pub const RULES: [RuleMeta; 15] = [
     RuleMeta {
         id: "BG001",
         slug: "process-execution",
         name: "Process execution",
         default_severity: Severity::High,
         description: "Runs external programs from build-time code.",
-        help_uri: "https://github.com/cargo-buildguard/rules/BG001",
+        help_uri: "https://github.com/emeraldsongold/cargo-buildguard#rule-catalog",
     },
     RuleMeta {
         id: "BG002",
@@ -32,7 +32,7 @@ pub const RULES: [RuleMeta; 12] = [
         name: "Network access",
         default_severity: Severity::Critical,
         description: "Uses network APIs during build-time code.",
-        help_uri: "https://github.com/cargo-buildguard/rules/BG002",
+        help_uri: "https://github.com/emeraldsongold/cargo-buildguard#rule-catalog",
     },
     RuleMeta {
         id: "BG003",
@@ -40,7 +40,7 @@ pub const RULES: [RuleMeta; 12] = [
         name: "Sensitive environment access",
         default_severity: Severity::High,
         description: "Reads potentially sensitive environment values.",
-        help_uri: "https://github.com/cargo-buildguard/rules/BG003",
+        help_uri: "https://github.com/emeraldsongold/cargo-buildguard#rule-catalog",
     },
     RuleMeta {
         id: "BG004",
@@ -48,7 +48,7 @@ pub const RULES: [RuleMeta; 12] = [
         name: "Sensitive path access",
         default_severity: Severity::Critical,
         description: "References sensitive user or system files.",
-        help_uri: "https://github.com/cargo-buildguard/rules/BG004",
+        help_uri: "https://github.com/emeraldsongold/cargo-buildguard#rule-catalog",
     },
     RuleMeta {
         id: "BG005",
@@ -56,7 +56,7 @@ pub const RULES: [RuleMeta; 12] = [
         name: "Filesystem write",
         default_severity: Severity::High,
         description: "Writes or modifies filesystem content.",
-        help_uri: "https://github.com/cargo-buildguard/rules/BG005",
+        help_uri: "https://github.com/emeraldsongold/cargo-buildguard#rule-catalog",
     },
     RuleMeta {
         id: "BG006",
@@ -64,7 +64,7 @@ pub const RULES: [RuleMeta; 12] = [
         name: "Dynamic library loading",
         default_severity: Severity::High,
         description: "Loads dynamic libraries at build time.",
-        help_uri: "https://github.com/cargo-buildguard/rules/BG006",
+        help_uri: "https://github.com/emeraldsongold/cargo-buildguard#rule-catalog",
     },
     RuleMeta {
         id: "BG007",
@@ -72,7 +72,7 @@ pub const RULES: [RuleMeta; 12] = [
         name: "Unsafe or FFI",
         default_severity: Severity::Medium,
         description: "Uses unsafe code, assembly, or foreign interfaces.",
-        help_uri: "https://github.com/cargo-buildguard/rules/BG007",
+        help_uri: "https://github.com/emeraldsongold/cargo-buildguard#rule-catalog",
     },
     RuleMeta {
         id: "BG008",
@@ -80,7 +80,7 @@ pub const RULES: [RuleMeta; 12] = [
         name: "Obfuscated payload",
         default_severity: Severity::High,
         description: "Contains likely encoded or opaque payload data.",
-        help_uri: "https://github.com/cargo-buildguard/rules/BG008",
+        help_uri: "https://github.com/emeraldsongold/cargo-buildguard#rule-catalog",
     },
     RuleMeta {
         id: "BG009",
@@ -88,7 +88,7 @@ pub const RULES: [RuleMeta; 12] = [
         name: "Path traversal include",
         default_severity: Severity::High,
         description: "Includes source outside the expected tree.",
-        help_uri: "https://github.com/cargo-buildguard/rules/BG009",
+        help_uri: "https://github.com/emeraldsongold/cargo-buildguard#rule-catalog",
     },
     RuleMeta {
         id: "BG010",
@@ -96,7 +96,7 @@ pub const RULES: [RuleMeta; 12] = [
         name: "Rustc flag injection",
         default_severity: Severity::Medium,
         description: "Emits Cargo directives that alter rustc behavior.",
-        help_uri: "https://github.com/cargo-buildguard/rules/BG010",
+        help_uri: "https://github.com/emeraldsongold/cargo-buildguard#rule-catalog",
     },
     RuleMeta {
         id: "BG011",
@@ -104,7 +104,7 @@ pub const RULES: [RuleMeta; 12] = [
         name: "Risky build dependency",
         default_severity: Severity::Medium,
         description: "Uses dependencies with capabilities often associated with staging.",
-        help_uri: "https://github.com/cargo-buildguard/rules/BG011",
+        help_uri: "https://github.com/emeraldsongold/cargo-buildguard#rule-catalog",
     },
     RuleMeta {
         id: "BG012",
@@ -112,6 +112,30 @@ pub const RULES: [RuleMeta; 12] = [
         name: "Unparseable source",
         default_severity: Severity::Low,
         description: "Could not parse source as Rust syntax.",
-        help_uri: "https://github.com/cargo-buildguard/rules/BG012",
+        help_uri: "https://github.com/emeraldsongold/cargo-buildguard#rule-catalog",
+    },
+    RuleMeta {
+        id: "BG013",
+        slug: "trojan-source-unicode",
+        name: "Trojan source Unicode",
+        default_severity: Severity::Critical,
+        description: "Detects bidirectional controls and suspicious invisible formatting characters.",
+        help_uri: "https://github.com/emeraldsongold/cargo-buildguard#rule-catalog",
+    },
+    RuleMeta {
+        id: "BG014",
+        slug: "raw-syscall-or-memory-exec",
+        name: "Raw syscall or executable memory",
+        default_severity: Severity::Critical,
+        description: "Detects syscall and executable-memory primitives used by fileless loaders.",
+        help_uri: "https://github.com/emeraldsongold/cargo-buildguard#rule-catalog",
+    },
+    RuleMeta {
+        id: "BG015",
+        slug: "proc-macro-file-read",
+        name: "Proc-macro file read",
+        default_severity: Severity::High,
+        description: "Detects filesystem reads performed by proc macros during builds and IDE indexing.",
+        help_uri: "https://github.com/emeraldsongold/cargo-buildguard#rule-catalog",
     },
 ];

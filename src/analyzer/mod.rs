@@ -2,6 +2,7 @@
 pub mod entropy;
 pub mod imports;
 pub mod manifest;
+pub mod suppressions;
 pub mod visitor;
 
 use crate::model::{Finding, Location, Severity, TargetKind, compute_fingerprint};
@@ -60,7 +61,7 @@ pub fn analyze_file(
             )];
         }
     };
-    match syn::parse_file(&source) {
+    let mut findings = match syn::parse_file(&source) {
         Ok(file) => visitor::analyze(&file, &source, path, crate_name, version, kind),
         Err(e) => vec![parse_finding(
             path,
@@ -69,7 +70,41 @@ pub fn analyze_file(
             kind,
             &e.to_string(),
         )],
+    };
+    findings.extend(unicode_findings(&source, path, crate_name, version, kind));
+    findings
+}
+fn unicode_findings(
+    source: &str,
+    path: &Path,
+    crate_name: &str,
+    version: &str,
+    kind: TargetKind,
+) -> Vec<Finding> {
+    let mut result = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut line = 1usize;
+    let mut col = 1usize;
+    let mut byte_offset = 0usize;
+    for ch in source.chars() {
+        let cp = ch as u32;
+        let suspicious = (0x202a..=0x202e).contains(&cp)
+            || (0x2066..=0x2069).contains(&cp)
+            || [0x200e, 0x200f, 0x061c, 0x200b, 0x200c, 0x200d].contains(&cp)
+            || (cp == 0xfeff && byte_offset > 3);
+        if suspicious && seen.insert((line, cp)) {
+            let msg = format!("suspicious invisible Unicode codepoint U+{cp:04X}");
+            result.push(Finding { rule_id:"BG013".into(), slug:"trojan-source-unicode".into(), severity:Severity::Critical, crate_name:crate_name.into(), crate_version:version.into(), target_kind:kind, location:Location { file:path.to_path_buf(), line, column:col, end_line:line, end_column:col+1 }, message:msg.clone(), snippet:source.lines().nth(line-1).map(str::to_owned), rationale:"Bidirectional controls and invisible formatting characters can disguise source behavior during review.".into(), fingerprint:compute_fingerprint(crate_name,"BG013",&path.display().to_string(),&format!("{line}:{col}:{cp}")), suppressed:false, suppression_reason:None });
+        }
+        if ch == '\n' {
+            line += 1;
+            col = 1;
+        } else {
+            col += 1;
+        }
+        byte_offset += ch.len_utf8();
     }
+    result
 }
 pub(super) fn large_file_finding(
     path: &Path,

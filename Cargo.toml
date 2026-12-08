@@ -1,10 +1,15 @@
 [package]
 name = "cargo-buildguard"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.85"
 license = "MIT OR Apache-2.0"
 description = "Static AST security analyzer for Rust build.rs scripts and proc-macro crates"
+repository = "https://github.com/emeraldsongold/cargo-buildguard"
+homepage = "https://github.com/emeraldsongold/cargo-buildguard"
+readme = "README.md"
+keywords = ["cargo", "security", "supply-chain", "static-analysis", "sarif"]
+categories = ["development-tools::cargo-plugins", "command-line-utilities"]
 
 [lib]
 name = "cargo_buildguard"

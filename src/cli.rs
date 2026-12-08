@@ -10,6 +10,10 @@ pub enum Format {
     Json,
     /// SARIF 2.1.0 report.
     Sarif,
+    /// GitHub Actions annotations.
+    Github,
+    /// GitHub-flavored Markdown.
+    Markdown,
 }
 /// ANSI color policy.
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -83,6 +87,18 @@ pub struct Cli {
     /// List rule registry.
     #[arg(long)]
     pub list_rules: bool,
+    /// Disable source-level inline suppressions.
+    #[arg(long)]
+    pub no_inline_ignores: bool,
+    /// Compare against a previous lockfile.
+    #[arg(long)]
+    pub diff_lockfile: Option<PathBuf>,
+    /// Compare against Cargo.lock at a git ref.
+    #[arg(long)]
+    pub diff_git: Option<String>,
+    /// Explain one rule.
+    #[arg(long)]
+    pub explain: Option<String>,
     /// Color policy.
     #[arg(long, value_enum, default_value = "auto")]
     pub color: ColorMode,

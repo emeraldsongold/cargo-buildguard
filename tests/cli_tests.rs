@@ -142,3 +142,205 @@ fn offline_cargo_metadata_workspace() {
             .any(|f| f["rule_id"] == "BG001")
     );
 }
+
+#[test]
+fn github_markdown_and_explain_formats() {
+    let d = tempdir().expect("temp");
+    let p = d.path().join("bad.rs");
+    fs::write(
+        &p,
+        "fn main(){ Command::new(\"curl\"); } // trouble % line\n",
+    )
+    .expect("source");
+    bin()
+        .arg("--path")
+        .arg(&p)
+        .arg("--format")
+        .arg("github")
+        .arg("--fail-on")
+        .arg("none")
+        .assert()
+        .success()
+        .stdout(predicates::str::contains("::error file=bad.rs,line=1,col="));
+    bin()
+        .arg("--path")
+        .arg(&p)
+        .arg("--format")
+        .arg("markdown")
+        .arg("--fail-on")
+        .arg("none")
+        .assert()
+        .success()
+        .stdout(predicates::str::contains(
+            "| Severity | Rule | Crate | Location | Message |",
+        ));
+    bin()
+        .arg("--explain")
+        .arg("BG001")
+        .assert()
+        .success()
+        .stdout(predicates::str::contains("Default severity: high"));
+    bin().arg("--explain").arg("bg013").assert().success();
+    bin().arg("--explain").arg("BG999").assert().code(2);
+}
+
+#[test]
+fn lockfile_delta_filters_unchanged_and_scans_changed_packages() {
+    let d = tempdir().expect("temp");
+    let root = d.path();
+    fs::create_dir_all(root.join("src")).expect("src");
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname='delta-app'\nversion='1.0.0'\nedition='2021'\nbuild='build.rs'\n[workspace]\nmembers=['new-dep']\nresolver='2'\n",
+    )
+    .expect("manifest");
+    fs::write(
+        root.join("build.rs"),
+        "fn main(){ Command::new(\"curl\"); }",
+    )
+    .expect("build");
+    fs::write(root.join("src/lib.rs"), "").expect("lib");
+    fs::create_dir_all(root.join("new-dep/src")).expect("new dep src");
+    fs::write(
+        root.join("new-dep/Cargo.toml"),
+        "[package]\nname='new-dep'\nversion='0.1.0'\nedition='2021'\nbuild='build.rs'\n",
+    )
+    .expect("new dep manifest");
+    fs::write(root.join("new-dep/src/lib.rs"), "").expect("new dep lib");
+    fs::write(
+        root.join("new-dep/build.rs"),
+        "fn main(){ Command::new(\"curl\"); }",
+    )
+    .expect("new dep build");
+    fs::write(
+        root.join("Cargo.lock"),
+        "version=3\n[[package]]\nname='delta-app'\nversion='1.0.0'\n[[package]]\nname='new-dep'\nversion='0.1.0'\n",
+    )
+    .expect("lock");
+    let old = root.join("old.lock");
+    fs::write(
+        &old,
+        "version=3\n[[package]]\nname='delta-app'\nversion='1.0.0'\n[[package]]\nname='new-dep'\nversion='0.1.0'\n",
+    )
+    .expect("old lock");
+    let unchanged = bin()
+        .current_dir(root)
+        .arg("--manifest-path")
+        .arg(root.join("Cargo.toml"))
+        .arg("--diff-lockfile")
+        .arg(&old)
+        .arg("--format")
+        .arg("json")
+        .arg("--fail-on")
+        .arg("none")
+        .output()
+        .expect("run");
+    let v: Value = serde_json::from_slice(&unchanged.stdout).expect("json");
+    assert!(
+        !v["findings"]
+            .as_array()
+            .expect("findings")
+            .iter()
+            .any(|f| f["rule_id"] == "BG001")
+    );
+    fs::write(
+        &old,
+        "version=3\n[[package]]\nname='delta-app'\nversion='0.9.0'\n",
+    )
+    .expect("old changed lock");
+    let changed = bin()
+        .current_dir(root)
+        .arg("--manifest-path")
+        .arg(root.join("Cargo.toml"))
+        .arg("--diff-lockfile")
+        .arg(&old)
+        .arg("--format")
+        .arg("json")
+        .arg("--fail-on")
+        .arg("none")
+        .output()
+        .expect("run");
+    let v: Value = serde_json::from_slice(&changed.stdout).expect("json");
+    let findings = v["findings"].as_array().expect("findings");
+    assert!(
+        findings
+            .iter()
+            .any(|f| f["rule_id"] == "BG001" && f["crate_name"] == "delta-app")
+    );
+    assert!(
+        findings
+            .iter()
+            .any(|f| f["rule_id"] == "BG001" && f["crate_name"] == "new-dep")
+    );
+}
+
+#[test]
+fn git_ref_lockfile_delta_uses_local_git_history() {
+    use std::process::Command as Process;
+    let d = tempdir().expect("temp");
+    let root = d.path();
+    fs::create_dir_all(root.join("src")).expect("src");
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname='git-delta-app'\nversion='1.0.0'\nedition='2021'\nbuild='build.rs'\n",
+    )
+    .expect("manifest");
+    fs::write(
+        root.join("build.rs"),
+        "fn main(){ Command::new(\"curl\"); }",
+    )
+    .expect("build");
+    fs::write(root.join("src/lib.rs"), "").expect("lib");
+    fs::write(
+        root.join("Cargo.lock"),
+        "version=3\n[[package]]\nname='git-delta-app'\nversion='0.9.0'\n",
+    )
+    .expect("old lock");
+    let git = |args: &[&str]| {
+        let output = Process::new("git")
+            .args(args)
+            .current_dir(root)
+            .output()
+            .expect("git");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    git(&["init", "-q"]);
+    git(&["config", "user.email", "test@example.invalid"]);
+    git(&["config", "user.name", "Buildguard Test"]);
+    git(&["add", "Cargo.lock", "Cargo.toml", "build.rs", "src/lib.rs"]);
+    git(&["commit", "-qm", "base"]);
+    fs::write(
+        root.join("Cargo.lock"),
+        "version=3\n[[package]]\nname='git-delta-app'\nversion='1.0.0'\n",
+    )
+    .expect("new lock");
+    git(&["add", "Cargo.lock"]);
+    git(&["commit", "-qm", "lock change"]);
+    let output = bin()
+        .current_dir(root)
+        .arg("--manifest-path")
+        .arg(root.join("Cargo.toml"))
+        .arg("--offline")
+        .arg("--diff-git")
+        .arg("HEAD~1")
+        .arg("--format")
+        .arg("json")
+        .arg("--fail-on")
+        .arg("none")
+        .output()
+        .expect("run");
+    assert!(output.status.success());
+    let report: Value = serde_json::from_slice(&output.stdout).expect("json");
+    assert!(
+        report["findings"]
+            .as_array()
+            .expect("findings")
+            .iter()
+            .any(|f| f["rule_id"] == "BG001")
+    );
+    assert!(report["diff_filter"].as_str().is_some());
+}

@@ -55,6 +55,9 @@ pub fn render(r: &ScanReport, color: ColorMode) -> String {
             }
         }
     }
+    if let Some(filter) = &r.diff_filter {
+        s.push_str(&format!("\nDependency filter: {filter}\n"));
+    }
     s.push_str(&format!("\nSummary: {} package(s), {} file(s); low {}, medium {}, high {}, critical {}; suppressed {}\n",r.scanned_packages.len(),r.scanned_files,r.summary.low,r.summary.medium,r.summary.high,r.summary.critical,r.summary.suppressed));
     s
 }

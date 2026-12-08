@@ -9,7 +9,7 @@ use crate::{
 };
 use proc_macro2::Span;
 use quote::ToTokens;
-use std::path::Path;
+use std::{collections::HashMap, path::Path};
 use syn::{
     spanned::Spanned,
     visit::{self, Visit},
@@ -32,8 +32,22 @@ pub fn analyze(
         kind,
         imports: ImportResolver::new(),
         findings: Vec::new(),
+        bindings: HashMap::new(),
     };
     for i in &file.items {
+        match i {
+            syn::Item::Const(c) => {
+                if let Some(value) = expr_string(&c.expr, &v.bindings) {
+                    v.bindings.insert(c.ident.to_string(), value);
+                }
+            }
+            syn::Item::Static(c) => {
+                if let Some(value) = expr_string(&c.expr, &v.bindings) {
+                    v.bindings.insert(c.ident.to_string(), value);
+                }
+            }
+            _ => {}
+        }
         if let syn::Item::Use(u) = i {
             if !(kind == TargetKind::ProcMacro && cfg_test(&u.attrs)) {
                 v.imports.add_use(u)
@@ -60,6 +74,7 @@ struct Detector<'a> {
     kind: TargetKind,
     imports: ImportResolver,
     findings: Vec<Finding>,
+    bindings: HashMap<String, String>,
 }
 impl Detector<'_> {
     fn add(&mut self, id: &str, sev: Severity, span: Span, msg: String) {
@@ -97,6 +112,9 @@ impl Detector<'_> {
             suppressed: false,
             suppression_reason: None,
         })
+    }
+    fn expr_value(&self, expr: &syn::Expr) -> Option<String> {
+        expr_string(expr, &self.bindings)
     }
     fn resolved(&self, p: &syn::Path) -> String {
         self.imports.resolve(p).join(" ")
@@ -150,6 +168,85 @@ impl Detector<'_> {
         args.to_token_stream().to_string()
     }
 }
+fn sensitive_path(s: &str) -> bool {
+    let low = s.to_ascii_lowercase();
+    [
+        ".ssh",
+        ".aws",
+        ".gnupg",
+        ".kube",
+        ".cargo/credentials",
+        ".cargo\\credentials",
+        ".npmrc",
+        ".netrc",
+        ".git-credentials",
+        "/etc/passwd",
+        "/etc/shadow",
+        "id_rsa",
+        "id_ed25519",
+        ".bashrc",
+        ".zshrc",
+        ".bash_profile",
+        ".profile",
+        "login data",
+        "keychain",
+    ]
+    .iter()
+    .any(|p| low.contains(p))
+}
+fn expr_string(expr: &syn::Expr, bindings: &HashMap<String, String>) -> Option<String> {
+    match expr {
+        syn::Expr::Lit(l) => {
+            if let syn::Lit::Str(s) = &l.lit {
+                Some(s.value())
+            } else {
+                None
+            }
+        }
+        syn::Expr::Path(p) => p
+            .path
+            .get_ident()
+            .and_then(|i| bindings.get(&i.to_string()).cloned()),
+        syn::Expr::Macro(m) if m.mac.path.is_ident("concat") => {
+            let mut values = Vec::new();
+            string_literals(m.mac.tokens.clone(), &mut values);
+            Some(values.concat())
+        }
+        syn::Expr::Try(t) => expr_string(&t.expr, bindings),
+        syn::Expr::Reference(r) => expr_string(&r.expr, bindings),
+        syn::Expr::Call(c)
+            if c.func
+                .to_token_stream()
+                .to_string()
+                .to_ascii_lowercase()
+                .contains("env :: var") =>
+        {
+            c.args
+                .first()
+                .and_then(|a| expr_string(a, bindings))
+                .filter(|v| v == "OUT_DIR")
+        }
+        syn::Expr::Call(c)
+            if c.func
+                .to_token_stream()
+                .to_string()
+                .to_ascii_lowercase()
+                .contains("pathbuf") =>
+        {
+            c.args.iter().find_map(|a| expr_string(a, bindings))
+        }
+        syn::Expr::MethodCall(m) => {
+            let base = expr_string(&m.receiver, bindings).unwrap_or_default();
+            let arg = m
+                .args
+                .first()
+                .and_then(|a| expr_string(a, bindings))
+                .unwrap_or_default();
+            Some(format!("{base}/{}", arg))
+        }
+        _ => None,
+    }
+}
 fn cfg_test(attrs: &[syn::Attribute]) -> bool {
     attrs.iter().any(|attr| {
         attr.path().is_ident("cfg") && attr.parse_args::<syn::Meta>().is_ok_and(meta_mentions_test)
@@ -181,10 +278,85 @@ fn string_literals(tokens: proc_macro2::TokenStream, output: &mut Vec<String>) {
     }
 }
 impl<'ast> Visit<'ast> for Detector<'_> {
+    fn visit_local(&mut self, n: &'ast syn::Local) {
+        if let (syn::Pat::Ident(pat), Some(init)) = (&n.pat, &n.init) {
+            if let Some(value) = self.expr_value(&init.expr) {
+                self.bindings.insert(pat.ident.to_string(), value);
+            }
+        }
+        visit::visit_local(self, n)
+    }
+    fn visit_block(&mut self, n: &'ast syn::Block) {
+        let saved = self.bindings.clone();
+        visit::visit_block(self, n);
+        self.bindings = saved;
+    }
     fn visit_expr_call(&mut self, n: &'ast syn::ExprCall) {
         if let syn::Expr::Path(cp) = &*n.func {
             let p = self.resolved(&cp.path).to_ascii_lowercase();
             let prefix = &n.to_token_stream().to_string();
+            if [
+                "syscall",
+                "libc::syscall",
+                "libc::mmap",
+                "mmap",
+                "libc::mprotect",
+                "mprotect",
+                "libc::memfd_create",
+                "memfd_create",
+                "libc::execveat",
+                "execveat",
+                "virtualalloc",
+                "virtualallocex",
+                "virtualprotect",
+                "ntallocatevirtualmemory",
+                "createremotethread",
+                "writeprocessmemory",
+            ]
+            .iter()
+            .any(|x| p.contains(x))
+            {
+                self.add(
+                    "BG014",
+                    Severity::Critical,
+                    n.span(),
+                    "raw syscall or executable-memory primitive".into(),
+                );
+            }
+            if self.kind == TargetKind::ProcMacro
+                && [
+                    "fs::read",
+                    "fs::read_to_string",
+                    "fs::read_dir",
+                    "file::open",
+                    "openoptions::open",
+                ]
+                .iter()
+                .any(|x| p.ends_with(x))
+            {
+                let arg = n
+                    .args
+                    .first()
+                    .and_then(|a| self.expr_value(a))
+                    .unwrap_or_default();
+                let call_text = n.to_token_stream().to_string();
+                let local_manifest = (arg.contains("CARGO_MANIFEST_DIR")
+                    || call_text.contains("CARGO_MANIFEST_DIR"))
+                    && !arg.contains(".ssh")
+                    && !arg.contains("credentials")
+                    && !call_text.contains(".ssh")
+                    && !call_text.contains("credentials");
+                self.add(
+                    "BG015",
+                    if local_manifest {
+                        Severity::Low
+                    } else {
+                        Severity::High
+                    },
+                    n.span(),
+                    "proc-macro filesystem read".into(),
+                );
+            }
             if p.ends_with("command::new")
                 || p.ends_with("::cmd")
                 || p.ends_with("libc::system")
@@ -192,10 +364,10 @@ impl<'ast> Visit<'ast> for Detector<'_> {
             {
                 let mut sev = Severity::High;
                 let mut what = "external process execution".to_string();
-                if let Some(syn::Expr::Lit(x)) = n.args.first() {
-                    if let syn::Lit::Str(l) = &x.lit {
-                        let b = l
-                            .value()
+                if let Some(arg) = n.args.first() {
+                    if let Some(value) = self.expr_value(arg) {
+                        let b = value
+                            .clone()
                             .rsplit(['/', '\\'])
                             .next()
                             .unwrap_or("")
@@ -223,7 +395,7 @@ impl<'ast> Visit<'ast> for Detector<'_> {
                         {
                             sev = Severity::Critical
                         }
-                        what = format!("external process execution via {}", l.value())
+                        what = format!("external process execution via {}", value)
                     }
                 }
                 self.add("BG001", sev, n.span(), what)
@@ -265,17 +437,7 @@ impl<'ast> Visit<'ast> for Detector<'_> {
                     "reads all environment variables".into(),
                 )
             } else if p.contains("env::var") || p.contains("env::var_os") {
-                let key = n.args.first().and_then(|x| {
-                    if let syn::Expr::Lit(l) = x {
-                        if let syn::Lit::Str(s) = &l.lit {
-                            Some(s.value())
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    }
-                });
+                let key = n.args.first().and_then(|x| self.expr_value(x));
                 let safe = key.as_deref().is_some_and(|k| {
                     [
                         "OUT_DIR",
@@ -367,6 +529,27 @@ impl<'ast> Visit<'ast> for Detector<'_> {
                 }
             }
             if [
+                "path::new",
+                "pathbuf::from",
+                "fs::read",
+                "fs::read_to_string",
+                "file::open",
+            ]
+            .iter()
+            .any(|x| p.ends_with(x))
+            {
+                if let Some(value) = n.args.first().and_then(|a| self.expr_value(a)) {
+                    if sensitive_path(&value) {
+                        self.add(
+                            "BG004",
+                            Severity::Critical,
+                            n.span(),
+                            "accesses a sensitive path through a binding".into(),
+                        );
+                    }
+                }
+            }
+            if [
                 "fs::write",
                 "fs::remove_file",
                 "fs::remove_dir",
@@ -381,7 +564,11 @@ impl<'ast> Visit<'ast> for Detector<'_> {
             .iter()
             .any(|x| p.ends_with(x))
             {
-                let arg = n.args.first().map(Self::path_arg).unwrap_or_default();
+                let arg = n
+                    .args
+                    .first()
+                    .map(|a| self.expr_value(a).unwrap_or_else(|| Self::path_arg(a)))
+                    .unwrap_or_default();
                 let low = arg.to_ascii_lowercase();
                 self.add(
                     "BG005",
@@ -502,6 +689,17 @@ impl<'ast> Visit<'ast> for Detector<'_> {
     fn visit_expr_method_call(&mut self, n: &'ast syn::ExprMethodCall) {
         let method = n.method.to_string();
         let chain = n.to_token_stream().to_string().to_ascii_lowercase();
+        if self.kind == TargetKind::ProcMacro && method == "open" && chain.contains("openoptions") {
+            let local = chain.contains("cargo_manifest_dir")
+                && !chain.contains(".ssh")
+                && !chain.contains("credentials");
+            self.add(
+                "BG015",
+                if local { Severity::Low } else { Severity::High },
+                n.span(),
+                "proc-macro filesystem read".into(),
+            );
+        }
         if ["write", "create", "create_new", "append"].contains(&method.as_str())
             && n.args.iter().any(|a| {
                 matches!(
@@ -540,6 +738,14 @@ impl<'ast> Visit<'ast> for Detector<'_> {
         let combined_literals = literals.concat();
         if name == "concat" && !combined_literals.is_empty() {
             self.check_string(&combined_literals, n.span());
+        }
+        if name == "syscall" {
+            self.add(
+                "BG014",
+                Severity::Critical,
+                n.span(),
+                "raw syscall macro".into(),
+            );
         }
         if matches!(name.as_str(), "asm" | "global_asm") {
             self.add(

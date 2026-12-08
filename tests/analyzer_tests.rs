@@ -310,3 +310,141 @@ fn report_paths_and_fingerprints_are_workspace_relative_and_portable() {
         "src/build.rs"
     );
 }
+
+#[test]
+fn v020_bindings_unicode_syscalls_and_inline_suppressions() {
+    let report = scan(concat!(
+        "const BIN: &str = \"curl\";\n",
+        "const KEY: &str = \"AWS_SECRET_ACCESS_KEY\";\n",
+        "fn first() { let _ = Command::new(BIN); let k = KEY; let _ = env::var(k); }\n",
+        "fn second() { let out = env::var(\"OUT_DIR\")?; let dest = PathBuf::from(out).join(\"gen.rs\"); fs::write(&dest, \"x\"); }\n",
+        "fn third() { unsafe { libc::mprotect(ptr, 1, 2); } }\n",
+        "fn fourth() { unsafe { VirtualAlloc(0, 1, 2, 4); } }\n",
+        "fn fifth() { unsafe { memfd_create(\"x\", 0); } }\n",
+        "// café is ordinary text\n",
+        "fn unicode() { let _ = \"hidden ",
+        "\u{202e}",
+        " text ",
+        "\u{200b}",
+        "\"; }\n",
+        "fn ignored() { let _=Command::new(\"curl\"); } // buildguard:ignore BG001 -- reviewed tool\n",
+        "// buildguard:ignore-next-line BG001, BG005 -- reviewed generated outputs\n",
+        "fn next() { let _=Command::new(\"curl\"); fs::write(\"/tmp/x\", \"x\"); }\n",
+        "fn wildcard() { let _=Command::new(\"curl\"); } // buildguard:ignore *\n",
+    ));
+    assert!(
+        report
+            .findings
+            .iter()
+            .any(|f| f.rule_id == "BG001"
+                && f.severity == cargo_buildguard::model::Severity::Critical)
+    );
+    assert!(
+        report
+            .findings
+            .iter()
+            .any(|f| f.rule_id == "BG003"
+                && f.severity == cargo_buildguard::model::Severity::Critical)
+    );
+    assert!(
+        report
+            .findings
+            .iter()
+            .any(|f| f.rule_id == "BG005" && f.severity == cargo_buildguard::model::Severity::Low)
+    );
+    assert_eq!(
+        report
+            .findings
+            .iter()
+            .filter(|f| f.rule_id == "BG014")
+            .count(),
+        3
+    );
+    assert!(
+        report
+            .findings
+            .iter()
+            .any(|f| f.rule_id == "BG013" && f.message.contains("U+202E"))
+    );
+    assert!(
+        report
+            .findings
+            .iter()
+            .any(|f| f.rule_id == "BG013" && f.message.contains("U+200B"))
+    );
+    assert!(
+        report
+            .findings
+            .iter()
+            .filter(|f| f.rule_id == "BG001" && f.suppressed)
+            .count()
+            >= 3
+    );
+    assert!(
+        !report
+            .findings
+            .iter()
+            .any(|f| f.rule_id == "BG013"
+                && f.snippet.as_deref().is_some_and(|s| s.contains("café")))
+    );
+}
+
+#[test]
+fn disabled_inline_suppressions_leave_finding_active() {
+    let d = tempdir().expect("tempdir");
+    let p = d.path().join("input.rs");
+    fs::write(
+        &p,
+        "fn main(){ Command::new(\"curl\"); } // buildguard:ignore BG001\n",
+    )
+    .expect("source");
+    let r = run_scan(&ScanOptions {
+        path: Some(p),
+        no_inline_ignores: true,
+        ..ScanOptions::default()
+    })
+    .expect("scan");
+    assert!(
+        r.findings
+            .iter()
+            .any(|f| f.rule_id == "BG001" && !f.suppressed)
+    );
+}
+
+#[test]
+fn proc_macro_reads_are_high_but_manifest_relative_reads_are_low() {
+    let d = tempdir().expect("temp");
+    let root = d.path();
+    fs::create_dir_all(root.join("src")).expect("src");
+    fs::write(root.join("Cargo.toml"), "[package]\nname='read-macro'\nversion='0.1.0'\nedition='2021'\n[lib]\nproc-macro=true\nbuild='build.rs'\n").expect("manifest");
+    fs::write(root.join("src/lib.rs"), "extern crate proc_macro; use proc_macro::TokenStream; #[proc_macro] pub fn read(_: TokenStream) -> TokenStream { let _=std::fs::read_to_string(\"/tmp/host-file\"); let _=std::fs::read_to_string(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/schema\")); TokenStream::new() }").expect("lib");
+    fs::write(
+        root.join("build.rs"),
+        "fn main(){ let _=std::fs::read_to_string(\"build-schema.txt\"); }",
+    )
+    .expect("build");
+    let report = run_scan(&ScanOptions {
+        manifest_path: Some(root.join("Cargo.toml")),
+        scan_build_scripts: true,
+        scan_proc_macros: true,
+        offline: true,
+        workspace_only: true,
+        ..ScanOptions::default()
+    })
+    .expect("scan");
+    let proc: Vec<_> = report
+        .findings
+        .iter()
+        .filter(|f| f.rule_id == "BG015")
+        .collect();
+    assert!(
+        proc.iter()
+            .any(|f| f.severity == cargo_buildguard::model::Severity::High)
+    );
+    assert!(
+        proc.iter()
+            .any(|f| f.severity == cargo_buildguard::model::Severity::Low)
+    );
+    assert!(!report.findings.iter().any(|f| f.rule_id == "BG015"
+        && f.target_kind == cargo_buildguard::model::TargetKind::BuildScript));
+}

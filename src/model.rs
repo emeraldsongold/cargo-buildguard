@@ -140,6 +140,10 @@ where
 /// Complete scan result.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ScanReport {
+    /// Dependency delta filter, when enabled.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
+    pub diff_filter: Option<String>,
     /// Report schema version.
     pub schema_version: String,
     /// Analyzer version.
