@@ -1,0 +1,7 @@
+/target/
+*.sarif
+*.tmp
+*.temp
+*~
+.DS_Store
+Thumbs.db

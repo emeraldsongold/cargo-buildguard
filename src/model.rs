@@ -1,0 +1,178 @@
+//! Public report and finding data types.
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::{fmt, path::PathBuf, str::FromStr};
+
+/// Finding severity, ordered from least to most severe.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Severity {
+    /// Informational risk.
+    Low,
+    /// Moderate risk.
+    Medium,
+    /// Serious risk.
+    High,
+    /// Immediate or severe risk.
+    Critical,
+}
+impl fmt::Display for Severity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{}",
+            match self {
+                Self::Low => "low",
+                Self::Medium => "medium",
+                Self::High => "high",
+                Self::Critical => "critical",
+            }
+        )
+    }
+}
+impl FromStr for Severity {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.to_ascii_lowercase().as_str() {
+            "low" => Ok(Self::Low),
+            "medium" => Ok(Self::Medium),
+            "high" => Ok(Self::High),
+            "critical" => Ok(Self::Critical),
+            _ => Err(format!("unknown severity: {s}")),
+        }
+    }
+}
+
+/// Kind of source analyzed.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TargetKind {
+    /// Cargo build script.
+    BuildScript,
+    /// A local module reachable from a build script.
+    BuildScriptHelper,
+    /// A procedural macro crate source file.
+    ProcMacro,
+    /// Cargo manifest.
+    Manifest,
+    /// Directly selected Rust source.
+    StandaloneFile,
+}
+/// One-based source location.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct Location {
+    /// Source file.
+    #[serde(serialize_with = "serialize_path_forward_slashes")]
+    pub file: PathBuf,
+    /// Starting line.
+    pub line: usize,
+    /// Starting column.
+    pub column: usize,
+    /// Ending line.
+    pub end_line: usize,
+    /// Ending column.
+    pub end_column: usize,
+}
+/// A security finding.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Finding {
+    /// Rule identifier.
+    pub rule_id: String,
+    /// Stable rule slug.
+    pub slug: String,
+    /// Severity.
+    pub severity: Severity,
+    /// Package name.
+    pub crate_name: String,
+    /// Package version.
+    pub crate_version: String,
+    /// Source kind.
+    pub target_kind: TargetKind,
+    /// Source span.
+    pub location: Location,
+    /// Human-readable diagnostic.
+    pub message: String,
+    /// Source excerpt.
+    pub snippet: Option<String>,
+    /// Explanation of the risk.
+    pub rationale: String,
+    /// Stable line-independent identifier.
+    pub fingerprint: String,
+    /// Whether suppressed by policy or baseline.
+    pub suppressed: bool,
+    /// Suppression explanation.
+    pub suppression_reason: Option<String>,
+}
+/// Per-severity finding counts.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct ScanSummary {
+    /// Low severity count.
+    pub low: usize,
+    /// Medium severity count.
+    pub medium: usize,
+    /// High severity count.
+    pub high: usize,
+    /// Critical severity count.
+    pub critical: usize,
+    /// Suppressed count.
+    pub suppressed: usize,
+}
+/// A package considered during scanning.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ScannedPackage {
+    /// Package name.
+    pub name: String,
+    /// Package version.
+    pub version: String,
+    /// Package root.
+    #[serde(serialize_with = "serialize_path_forward_slashes")]
+    pub manifest_path: PathBuf,
+}
+fn serialize_path_forward_slashes<S>(
+    path: &std::path::Path,
+    serializer: S,
+) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    serializer.serialize_str(&path.to_string_lossy().replace('\\', "/"))
+}
+/// Complete scan result.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ScanReport {
+    /// Report schema version.
+    pub schema_version: String,
+    /// Analyzer version.
+    pub tool_version: String,
+    /// Packages examined.
+    pub scanned_packages: Vec<ScannedPackage>,
+    /// Number of source/manifest files examined.
+    pub scanned_files: usize,
+    /// Findings.
+    pub findings: Vec<Finding>,
+    /// Aggregate counts.
+    pub summary: ScanSummary,
+}
+/// Stable identifier for a finding, independent of source line shifts.
+pub fn compute_fingerprint(
+    crate_name: &str,
+    rule_id: &str,
+    relative_file: &str,
+    normalized_snippet_or_msg: &str,
+) -> String {
+    let mut h = Sha256::new();
+    let portable_file = relative_file.replace('\\', "/");
+    for part in [
+        crate_name,
+        rule_id,
+        &portable_file,
+        normalized_snippet_or_msg,
+    ] {
+        h.update(part.as_bytes());
+        h.update([0]);
+    }
+    h.finalize()[..16]
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
