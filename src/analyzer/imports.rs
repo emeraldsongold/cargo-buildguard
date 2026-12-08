@@ -51,7 +51,11 @@ impl ImportResolver {
                         flatten(t, p.clone(), n, g)
                     }
                 }
-                syn::UseTree::Glob(_) => g.push(p),
+                syn::UseTree::Glob(_) => {
+                    if !g.contains(&p) {
+                        g.push(p);
+                    }
+                }
             }
         }
         flatten(&item.tree, String::new(), &mut self.names, &mut self.globs)

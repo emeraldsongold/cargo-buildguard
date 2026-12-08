@@ -82,6 +82,9 @@ pub enum BuildguardError {
 }
 /// Analyze sources selected by the options and return a report.
 pub fn run_scan(options: &ScanOptions) -> Result<ScanReport, BuildguardError> {
+    if options.diff_lockfile.is_some() && options.diff_git.is_some() {
+        return Err(crate::diff::DiffError::ConflictingModes.into());
+    }
     let cfg = if let Some(p) = &options.config {
         load_config(p)?
     } else if PathBuf::from("buildguard.toml").exists() {
@@ -100,10 +103,8 @@ pub fn run_scan(options: &ScanOptions) -> Result<ScanReport, BuildguardError> {
         scan_dependencies: cfg.policy.scan_dependencies,
         build_scripts: options.scan_build_scripts && cfg.policy.scan_build_scripts,
         proc_macros: options.scan_proc_macros && cfg.policy.scan_proc_macros,
+        inline_ignores: !options.no_inline_ignores,
     })?;
-    if !options.no_inline_ignores {
-        crate::analyzer::suppressions::apply(&mut d.findings);
-    }
     let diff_filter = if options.diff_lockfile.is_some() || options.diff_git.is_some() {
         let old = crate::diff::previous_packages(options, options.manifest_path.as_deref())?;
         let current_path = options
@@ -133,25 +134,13 @@ pub fn run_scan(options: &ScanOptions) -> Result<ScanReport, BuildguardError> {
         None
     };
     normalize_report_paths(&mut d, options);
+    let allowlist = cfg.allow.iter().map(CompiledAllow::new).collect::<Vec<_>>();
     let mut findings = d.findings;
     findings.retain(|f| !cfg.policy.disabled_rules.iter().any(|r| r == &f.rule_id));
-    for f in &mut findings {
-        for a in &cfg.allow {
-            let crate_ok = glob_match(&a.crate_pattern, &f.crate_name);
-            let version_ok = a
-                .version
-                .as_deref()
-                .is_none_or(|v| glob_match(v, &f.crate_version));
-            let rule_ok = a.rules.is_empty() || a.rules.iter().any(|r| r == "*" || r == &f.rule_id);
-            let path_ok = a
-                .path
-                .as_deref()
-                .is_none_or(|p| glob_match(p, &f.location.file.to_string_lossy()));
-            if crate_ok && version_ok && rule_ok && path_ok {
-                f.suppressed = true;
-                f.suppression_reason = Some(a.reason.clone());
-                break;
-            }
+    for finding in &mut findings {
+        if let Some(allow) = allowlist.iter().find(|allow| allow.matches(finding)) {
+            finding.suppressed = true;
+            finding.suppression_reason = Some(allow.reason.to_owned());
         }
     }
     let baseline = options
@@ -276,7 +265,7 @@ fn relative_portable_path(
         );
     };
     let relative = relative.to_path_buf();
-    let text = relative.to_string_lossy().replace('\\', "/");
+    let text = model::forward_slashes(&relative.to_string_lossy()).into_owned();
     if text.starts_with('/') || text.as_bytes().get(1) == Some(&b':') {
         format!(
             "external/{crate_name}/{}",
@@ -286,9 +275,57 @@ fn relative_portable_path(
         text
     }
 }
-fn glob_match(pattern: &str, value: &str) -> bool {
+struct CompiledAllow<'a> {
+    crate_matcher: Option<globset::GlobMatcher>,
+    version_matcher: OptionalGlob,
+    path_matcher: OptionalGlob,
+    rules: &'a [String],
+    reason: &'a str,
+}
+impl<'a> CompiledAllow<'a> {
+    fn new(rule: &'a config::AllowRule) -> Self {
+        Self {
+            crate_matcher: compile_glob(&rule.crate_pattern),
+            version_matcher: OptionalGlob::compile(rule.version.as_deref()),
+            path_matcher: OptionalGlob::compile(rule.path.as_deref()),
+            rules: &rule.rules,
+            reason: &rule.reason,
+        }
+    }
+    fn matches(&self, finding: &Finding) -> bool {
+        self.crate_matcher
+            .as_ref()
+            .is_some_and(|g| g.is_match(&finding.crate_name))
+            && self.version_matcher.matches(&finding.crate_version)
+            && (self.rules.is_empty()
+                || self.rules.iter().any(|r| r == "*" || r == &finding.rule_id))
+            && self
+                .path_matcher
+                .matches(finding.location.file.to_string_lossy().as_ref())
+    }
+}
+enum OptionalGlob {
+    Unset,
+    Valid(globset::GlobMatcher),
+    Invalid,
+}
+impl OptionalGlob {
+    fn compile(pattern: Option<&str>) -> Self {
+        match pattern {
+            None => Self::Unset,
+            Some(pattern) => compile_glob(pattern).map_or(Self::Invalid, Self::Valid),
+        }
+    }
+    fn matches(&self, value: &str) -> bool {
+        match self {
+            Self::Unset => true,
+            Self::Valid(matcher) => matcher.is_match(value),
+            Self::Invalid => false,
+        }
+    }
+}
+fn compile_glob(pattern: &str) -> Option<globset::GlobMatcher> {
     globset::Glob::new(pattern)
         .ok()
-        .and_then(|g| g.compile_matcher().is_match(value).then_some(()))
-        .is_some()
+        .map(|glob| glob.compile_matcher())
 }

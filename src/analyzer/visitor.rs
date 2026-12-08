@@ -1,6 +1,6 @@
 //! AST visitor implementing source based security detections.
 use super::{
-    entropy::{looks_like_base64, looks_like_hex, shannon_entropy},
+    entropy::{looks_like_payload, shannon_entropy},
     imports::ImportResolver,
 };
 use crate::{
@@ -25,7 +25,6 @@ pub fn analyze(
     kind: TargetKind,
 ) -> Vec<Finding> {
     let mut v = Detector {
-        source,
         path,
         crate_name,
         version,
@@ -33,27 +32,11 @@ pub fn analyze(
         imports: ImportResolver::new(),
         findings: Vec::new(),
         bindings: HashMap::new(),
+        const_bindings: HashMap::new(),
+        lines: source.lines().collect(),
     };
-    for i in &file.items {
-        match i {
-            syn::Item::Const(c) => {
-                if let Some(value) = expr_string(&c.expr, &v.bindings) {
-                    v.bindings.insert(c.ident.to_string(), value);
-                }
-            }
-            syn::Item::Static(c) => {
-                if let Some(value) = expr_string(&c.expr, &v.bindings) {
-                    v.bindings.insert(c.ident.to_string(), value);
-                }
-            }
-            _ => {}
-        }
-        if let syn::Item::Use(u) = i {
-            if !(kind == TargetKind::ProcMacro && cfg_test(&u.attrs)) {
-                v.imports.add_use(u)
-            }
-        }
-    }
+    v.precollect_items(&file.items);
+    v.bindings = v.const_bindings.clone();
     v.visit_file(file);
     let mut seen = std::collections::HashSet::new();
     v.findings.retain(|f| {
@@ -67,7 +50,6 @@ pub fn analyze(
     v.findings
 }
 struct Detector<'a> {
-    source: &'a str,
     path: &'a Path,
     crate_name: &'a str,
     version: &'a str,
@@ -75,6 +57,8 @@ struct Detector<'a> {
     imports: ImportResolver,
     findings: Vec<Finding>,
     bindings: HashMap<String, String>,
+    const_bindings: HashMap<String, String>,
+    lines: Vec<&'a str>,
 }
 impl Detector<'_> {
     fn add(&mut self, id: &str, sev: Severity, span: Span, msg: String) {
@@ -82,15 +66,16 @@ impl Detector<'_> {
         let sl = span.start();
         let en = span.end();
         let line = sl.line.max(1);
-        let col = sl.column + 1;
+        let col = Self::source_column(sl.column);
+        let end_line = en.line.max(line);
+        let end_column = Self::source_column(en.column);
         let snippet = self
-            .source
-            .lines()
-            .nth(line.saturating_sub(1))
-            .map(str::trim)
-            .map(str::to_string);
+            .lines
+            .get(line.saturating_sub(1))
+            .map(|s| s.trim().to_owned());
         let rel = self.path.display().to_string();
-        let normalized = snippet.clone().unwrap_or_else(|| msg.clone());
+        let normalized = snippet.as_deref().unwrap_or(&msg);
+        let fingerprint = compute_fingerprint(self.crate_name, id, &rel, normalized);
         self.findings.push(Finding {
             rule_id: id.into(),
             slug: meta.map(|m| m.slug).unwrap_or("unknown").into(),
@@ -102,16 +87,54 @@ impl Detector<'_> {
                 file: self.path.to_path_buf(),
                 line,
                 column: col,
-                end_line: en.line.max(line),
-                end_column: en.column + 1,
+                end_line,
+                end_column,
             },
             message: msg,
             snippet,
             rationale: meta.map(|m| m.description).unwrap_or("").into(),
-            fingerprint: compute_fingerprint(self.crate_name, id, &rel, &normalized),
+            fingerprint,
             suppressed: false,
             suppression_reason: None,
         })
+    }
+    fn source_column(column: usize) -> usize {
+        column + 1
+    }
+    fn with_function_scope(&mut self, f: impl FnOnce(&mut Self)) {
+        let previous = std::mem::replace(&mut self.bindings, self.const_bindings.clone());
+        f(self);
+        self.bindings = previous;
+    }
+    fn precollect_items(&mut self, items: &[syn::Item]) {
+        for item in items {
+            if let syn::Item::Use(import) = item {
+                self.add_use(import);
+            }
+        }
+        for _ in 0..items.len() {
+            let mut changed = false;
+            for item in items {
+                let (name, expr) = match item {
+                    syn::Item::Const(item) => (item.ident.to_string(), &*item.expr),
+                    syn::Item::Static(item) => (item.ident.to_string(), &*item.expr),
+                    _ => continue,
+                };
+                if let Some(value) = expr_string(expr, &self.const_bindings) {
+                    if self.const_bindings.insert(name, value.clone()).as_ref() != Some(&value) {
+                        changed = true;
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+    }
+    fn add_use(&mut self, item: &syn::ItemUse) {
+        if !(self.kind == TargetKind::ProcMacro && cfg_test(&item.attrs)) {
+            self.imports.add_use(item);
+        }
     }
     fn expr_value(&self, expr: &syn::Expr) -> Option<String> {
         expr_string(expr, &self.bindings)
@@ -120,79 +143,91 @@ impl Detector<'_> {
         self.imports.resolve(p).join(" ")
     }
     fn check_string(&mut self, s: &str, span: Span) {
-        let low = s.to_ascii_lowercase();
-        let paths = [
-            ".ssh",
-            ".aws",
-            ".gnupg",
-            ".kube",
-            ".cargo/credentials",
-            ".cargo\\credentials",
-            ".npmrc",
-            ".netrc",
-            ".git-credentials",
-            "/etc/passwd",
-            "/etc/shadow",
-            "id_rsa",
-            "id_ed25519",
-            ".bashrc",
-            ".zshrc",
-            ".bash_profile",
-            ".profile",
-            "login data",
-            "keychain",
-        ];
-        if paths.iter().any(|p| low.contains(p)) {
+        if sensitive_path(s) {
             self.add(
                 "BG004",
                 Severity::Critical,
                 span,
                 "string references a sensitive path".into(),
-            )
+            );
         }
-        let compact = s.chars().filter(|c| !c.is_whitespace()).collect::<String>();
-        if compact.len() >= 64
-            && (looks_like_base64(&compact)
-                || looks_like_hex(&compact)
-                || (!s.contains(' ') && shannon_entropy(s.as_bytes()) >= 4.2))
-        {
+        if looks_like_payload(s) {
             self.add(
                 "BG008",
                 Severity::High,
                 span,
                 "long high-entropy string may contain an obfuscated payload".into(),
-            )
+            );
         }
     }
     fn path_arg(args: &syn::Expr) -> String {
         args.to_token_stream().to_string()
     }
 }
+const SENSITIVE_PATH_MARKERS: &[&str] = &[
+    ".ssh",
+    ".aws",
+    ".gnupg",
+    ".kube",
+    ".cargo/credentials",
+    ".cargo\\credentials",
+    ".npmrc",
+    ".netrc",
+    ".git-credentials",
+    "/etc/passwd",
+    "/etc/shadow",
+    "id_rsa",
+    "id_ed25519",
+    ".bashrc",
+    ".zshrc",
+    ".bash_profile",
+    ".profile",
+    "login data",
+    "keychain",
+];
+fn has_path_suffix(candidates: &str, penultimate: &str, last: &str) -> bool {
+    candidates.split_whitespace().any(|candidate| {
+        let mut segments = candidate.rsplit("::");
+        segments.next() == Some(last) && segments.next() == Some(penultimate)
+    })
+}
+fn has_libc_exec_path(candidates: &str) -> bool {
+    candidates.split_whitespace().any(|candidate| {
+        let mut segments = candidate.rsplit("::");
+        segments
+            .next()
+            .is_some_and(|segment| segment.starts_with("exec"))
+            && segments.next() == Some("libc")
+    })
+}
+fn has_final_path_segment(candidates: &str, expected: &str) -> bool {
+    candidates.split_whitespace().any(|candidate| {
+        candidate
+            .rsplit("::")
+            .next()
+            .is_some_and(|segment| segment == expected)
+    })
+}
+fn contains_ascii_case_insensitive(haystack: &str, needle: &str) -> bool {
+    haystack
+        .as_bytes()
+        .windows(needle.len())
+        .any(|window| window.eq_ignore_ascii_case(needle.as_bytes()))
+}
 fn sensitive_path(s: &str) -> bool {
-    let low = s.to_ascii_lowercase();
-    [
-        ".ssh",
-        ".aws",
-        ".gnupg",
-        ".kube",
-        ".cargo/credentials",
-        ".cargo\\credentials",
-        ".npmrc",
-        ".netrc",
-        ".git-credentials",
-        "/etc/passwd",
-        "/etc/shadow",
-        "id_rsa",
-        "id_ed25519",
-        ".bashrc",
-        ".zshrc",
-        ".bash_profile",
-        ".profile",
-        "login data",
-        "keychain",
-    ]
-    .iter()
-    .any(|p| low.contains(p))
+    SENSITIVE_PATH_MARKERS
+        .iter()
+        .any(|marker| contains_ascii_case_insensitive(s, marker))
+}
+fn path_ends_with(expr: &syn::Expr, penultimate: &str, last: &str) -> bool {
+    let syn::Expr::Path(path) = expr else {
+        return false;
+    };
+    let mut segments = path.path.segments.iter().rev();
+    segments.next().is_some_and(|segment| segment.ident == last)
+        && segments
+            .next()
+            .is_some_and(|segment| segment.ident == penultimate)
 }
 fn expr_string(expr: &syn::Expr, bindings: &HashMap<String, String>) -> Option<String> {
     match expr {
@@ -214,35 +249,23 @@ fn expr_string(expr: &syn::Expr, bindings: &HashMap<String, String>) -> Option<S
         }
         syn::Expr::Try(t) => expr_string(&t.expr, bindings),
         syn::Expr::Reference(r) => expr_string(&r.expr, bindings),
-        syn::Expr::Call(c)
-            if c.func
-                .to_token_stream()
-                .to_string()
-                .to_ascii_lowercase()
-                .contains("env :: var") =>
-        {
-            c.args
-                .first()
-                .and_then(|a| expr_string(a, bindings))
-                .filter(|v| v == "OUT_DIR")
-        }
-        syn::Expr::Call(c)
-            if c.func
-                .to_token_stream()
-                .to_string()
-                .to_ascii_lowercase()
-                .contains("pathbuf") =>
-        {
+        syn::Expr::Call(c) if path_ends_with(&c.func, "env", "var") => c
+            .args
+            .first()
+            .and_then(|a| expr_string(a, bindings))
+            .filter(|v| v == "OUT_DIR"),
+        syn::Expr::Call(c) if path_ends_with(&c.func, "PathBuf", "from") => {
             c.args.iter().find_map(|a| expr_string(a, bindings))
         }
         syn::Expr::MethodCall(m) => {
-            let base = expr_string(&m.receiver, bindings).unwrap_or_default();
-            let arg = m
-                .args
-                .first()
-                .and_then(|a| expr_string(a, bindings))
-                .unwrap_or_default();
-            Some(format!("{base}/{}", arg))
+            let base = expr_string(&m.receiver, bindings);
+            let arg = m.args.first().and_then(|a| expr_string(a, bindings));
+            match (base, arg) {
+                (Some(base), Some(arg)) => Some(format!("{base}/{arg}")),
+                (Some(base), None) => Some(base),
+                (None, Some(arg)) => Some(arg),
+                (None, None) => None,
+            }
         }
         _ => None,
     }
@@ -279,32 +302,46 @@ fn string_literals(tokens: proc_macro2::TokenStream, output: &mut Vec<String>) {
 }
 impl<'ast> Visit<'ast> for Detector<'_> {
     fn visit_local(&mut self, n: &'ast syn::Local) {
-        if let (syn::Pat::Ident(pat), Some(init)) = (&n.pat, &n.init) {
-            if let Some(value) = self.expr_value(&init.expr) {
-                self.bindings.insert(pat.ident.to_string(), value);
+        let binding = if let syn::Pat::Ident(pat) = &n.pat {
+            Some((
+                pat.ident.to_string(),
+                n.init.as_ref().and_then(|init| self.expr_value(&init.expr)),
+            ))
+        } else {
+            None
+        };
+        visit::visit_local(self, n);
+        if let Some((name, value)) = binding {
+            self.bindings.remove(&name);
+            if let Some(value) = value {
+                self.bindings.insert(name, value);
             }
         }
-        visit::visit_local(self, n)
     }
     fn visit_block(&mut self, n: &'ast syn::Block) {
-        let saved = self.bindings.clone();
+        let saved_bindings = self.bindings.clone();
+        let saved_imports = self.imports.clone();
+        for stmt in &n.stmts {
+            if let syn::Stmt::Item(syn::Item::Use(item)) = stmt {
+                self.add_use(item);
+            }
+        }
         visit::visit_block(self, n);
-        self.bindings = saved;
+        self.bindings = saved_bindings;
+        self.imports = saved_imports;
+    }
+    fn visit_item_use(&mut self, n: &'ast syn::ItemUse) {
+        self.add_use(n);
+        visit::visit_item_use(self, n)
     }
     fn visit_expr_call(&mut self, n: &'ast syn::ExprCall) {
         if let syn::Expr::Path(cp) = &*n.func {
             let p = self.resolved(&cp.path).to_ascii_lowercase();
-            let prefix = &n.to_token_stream().to_string();
             if [
                 "syscall",
-                "libc::syscall",
-                "libc::mmap",
                 "mmap",
-                "libc::mprotect",
                 "mprotect",
-                "libc::memfd_create",
                 "memfd_create",
-                "libc::execveat",
                 "execveat",
                 "virtualalloc",
                 "virtualallocex",
@@ -314,7 +351,7 @@ impl<'ast> Visit<'ast> for Detector<'_> {
                 "writeprocessmemory",
             ]
             .iter()
-            .any(|x| p.contains(x))
+            .any(|name| has_final_path_segment(&p, name))
             {
                 self.add(
                     "BG014",
@@ -340,12 +377,12 @@ impl<'ast> Visit<'ast> for Detector<'_> {
                     .and_then(|a| self.expr_value(a))
                     .unwrap_or_default();
                 let call_text = n.to_token_stream().to_string();
-                let local_manifest = (arg.contains("CARGO_MANIFEST_DIR")
-                    || call_text.contains("CARGO_MANIFEST_DIR"))
-                    && !arg.contains(".ssh")
-                    && !arg.contains("credentials")
-                    && !call_text.contains(".ssh")
-                    && !call_text.contains("credentials");
+                let local_manifest = (contains_ascii_case_insensitive(&arg, "CARGO_MANIFEST_DIR")
+                    || contains_ascii_case_insensitive(&call_text, "CARGO_MANIFEST_DIR"))
+                    && !contains_ascii_case_insensitive(&arg, ".ssh")
+                    && !contains_ascii_case_insensitive(&arg, "credentials")
+                    && !contains_ascii_case_insensitive(&call_text, ".ssh")
+                    && !contains_ascii_case_insensitive(&call_text, "credentials");
                 self.add(
                     "BG015",
                     if local_manifest {
@@ -357,17 +394,16 @@ impl<'ast> Visit<'ast> for Detector<'_> {
                     "proc-macro filesystem read".into(),
                 );
             }
-            if p.ends_with("command::new")
-                || p.ends_with("::cmd")
-                || p.ends_with("libc::system")
-                || p.contains("libc::exec")
+            if has_path_suffix(&p, "command", "new")
+                || has_final_path_segment(&p, "cmd")
+                || has_path_suffix(&p, "libc", "system")
+                || has_libc_exec_path(&p)
             {
                 let mut sev = Severity::High;
                 let mut what = "external process execution".to_string();
                 if let Some(arg) = n.args.first() {
                     if let Some(value) = self.expr_value(arg) {
                         let b = value
-                            .clone()
                             .rsplit(['/', '\\'])
                             .next()
                             .unwrap_or("")
@@ -569,10 +605,11 @@ impl<'ast> Visit<'ast> for Detector<'_> {
                     .first()
                     .map(|a| self.expr_value(a).unwrap_or_else(|| Self::path_arg(a)))
                     .unwrap_or_default();
-                let low = arg.to_ascii_lowercase();
                 self.add(
                     "BG005",
-                    if low.contains("out_dir") || low.contains("outdir") {
+                    if contains_ascii_case_insensitive(&arg, "out_dir")
+                        || contains_ascii_case_insensitive(&arg, "outdir")
+                    {
                         Severity::Low
                     } else {
                         Severity::High
@@ -595,7 +632,6 @@ impl<'ast> Visit<'ast> for Detector<'_> {
                     "dynamic library loading".into(),
                 )
             }
-            let _ = prefix;
         }
         visit::visit_expr_call(self, n)
     }
@@ -615,25 +651,35 @@ impl<'ast> Visit<'ast> for Detector<'_> {
                 "unsafe function".into(),
             )
         }
-        visit::visit_item_fn(self, n)
+        self.with_function_scope(|this| visit::visit_item_fn(this, n))
     }
     fn visit_impl_item_fn(&mut self, n: &'ast syn::ImplItemFn) {
         if self.kind == TargetKind::ProcMacro && cfg_test(&n.attrs) {
             return;
         }
-        visit::visit_impl_item_fn(self, n)
+        self.with_function_scope(|this| visit::visit_impl_item_fn(this, n))
     }
     fn visit_trait_item_fn(&mut self, n: &'ast syn::TraitItemFn) {
         if self.kind == TargetKind::ProcMacro && cfg_test(&n.attrs) {
             return;
         }
-        visit::visit_trait_item_fn(self, n)
+        self.with_function_scope(|this| visit::visit_trait_item_fn(this, n))
     }
     fn visit_item_mod(&mut self, n: &'ast syn::ItemMod) {
         if self.kind == TargetKind::ProcMacro && cfg_test(&n.attrs) {
             return;
         }
-        visit::visit_item_mod(self, n)
+        let saved_imports = std::mem::replace(&mut self.imports, ImportResolver::new());
+        let saved_bindings = std::mem::take(&mut self.bindings);
+        let saved_constants = std::mem::take(&mut self.const_bindings);
+        if let Some((_, items)) = &n.content {
+            self.precollect_items(items);
+            self.bindings = self.const_bindings.clone();
+        }
+        visit::visit_item_mod(self, n);
+        self.imports = saved_imports;
+        self.bindings = saved_bindings;
+        self.const_bindings = saved_constants;
     }
     fn visit_item_foreign_mod(&mut self, n: &'ast syn::ItemForeignMod) {
         self.add(
@@ -688,37 +734,55 @@ impl<'ast> Visit<'ast> for Detector<'_> {
     }
     fn visit_expr_method_call(&mut self, n: &'ast syn::ExprMethodCall) {
         let method = n.method.to_string();
-        let chain = n.to_token_stream().to_string().to_ascii_lowercase();
-        if self.kind == TargetKind::ProcMacro && method == "open" && chain.contains("openoptions") {
-            let local = chain.contains("cargo_manifest_dir")
-                && !chain.contains(".ssh")
-                && !chain.contains("credentials");
+        if method == "join"
+            && n.args
+                .first()
+                .and_then(|arg| self.expr_value(arg))
+                .is_some_and(|value| sensitive_path(&value))
+        {
             self.add(
-                "BG015",
-                if local { Severity::Low } else { Severity::High },
+                "BG004",
+                Severity::Critical,
                 n.span(),
-                "proc-macro filesystem read".into(),
+                "joins a sensitive path resolved through a binding".into(),
             );
         }
-        if ["write", "create", "create_new", "append"].contains(&method.as_str())
-            && n.args.iter().any(|a| {
+        if self.kind == TargetKind::ProcMacro && method == "open" {
+            let receiver = n.receiver.to_token_stream().to_string();
+            let chain = format!("{receiver} open");
+            if contains_ascii_case_insensitive(&chain, "openoptions") {
+                let local = contains_ascii_case_insensitive(&chain, "cargo_manifest_dir")
+                    && !contains_ascii_case_insensitive(&chain, ".ssh")
+                    && !contains_ascii_case_insensitive(&chain, "credentials");
+                self.add(
+                    "BG015",
+                    if local { Severity::Low } else { Severity::High },
+                    n.span(),
+                    "proc-macro filesystem read".into(),
+                );
+            }
+        }
+        let write_mode = ["write", "create", "create_new", "append"].contains(&method.as_str())
+            && n.args.iter().any(|arg| {
                 matches!(
-                    a,
+                    arg,
                     syn::Expr::Lit(syn::ExprLit {
                         lit: syn::Lit::Bool(syn::LitBool { value: true, .. }),
                         ..
                     })
                 )
-            })
-            && (chain.contains("openoptions") || chain.contains(".open("))
-        {
-            let safe = chain.contains("out_dir") || chain.contains("outdir");
-            self.add(
-                "BG005",
-                if safe { Severity::Low } else { Severity::High },
-                n.span(),
-                "filesystem write enabled through OpenOptions".into(),
-            );
+            });
+        if write_mode {
+            let chain = n.to_token_stream().to_string().to_ascii_lowercase();
+            if chain.contains("openoptions") || chain.contains(".open(") {
+                let safe = chain.contains("out_dir") || chain.contains("outdir");
+                self.add(
+                    "BG005",
+                    if safe { Severity::Low } else { Severity::High },
+                    n.span(),
+                    "filesystem write enabled through OpenOptions".into(),
+                );
+            }
         }
         visit::visit_expr_method_call(self, n)
     }
@@ -729,7 +793,6 @@ impl<'ast> Visit<'ast> for Detector<'_> {
             .last()
             .map(|s| s.ident.to_string())
             .unwrap_or_default();
-        let tokens = n.tokens.to_string();
         let mut literals = Vec::new();
         string_literals(n.tokens.clone(), &mut literals);
         for literal in &literals {
@@ -870,17 +933,18 @@ impl<'ast> Visit<'ast> for Detector<'_> {
                 }
             }
         }
+        let cargo_directive = [
+            "cargo:rustc-link-arg",
+            "cargo::rustc-link-arg",
+            "cargo:rustc-env",
+            "cargo::rustc-env",
+            "cargo:rustc-cdylib-link-arg",
+            "cargo::rustc-cdylib-link-arg",
+        ];
         if ["println", "eprintln", "print"].contains(&name.as_str())
-            && [
-                "cargo:rustc-link-arg",
-                "cargo::rustc-link-arg",
-                "cargo:rustc-env",
-                "cargo::rustc-env",
-                "cargo:rustc-cdylib-link-arg",
-                "cargo::rustc-cdylib-link-arg",
-            ]
-            .iter()
-            .any(|x| tokens.contains(x) || combined_literals.contains(x))
+            && cargo_directive
+                .iter()
+                .any(|x| combined_literals.contains(x) || n.tokens.to_string().contains(x))
         {
             self.add(
                 "BG010",

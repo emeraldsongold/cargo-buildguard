@@ -1,7 +1,7 @@
 //! Public report and finding data types.
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::{fmt, path::PathBuf, str::FromStr};
+use std::{borrow::Cow, fmt, path::PathBuf, str::FromStr};
 
 /// Finding severity, ordered from least to most severe.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
@@ -135,7 +135,15 @@ fn serialize_path_forward_slashes<S>(
 where
     S: serde::Serializer,
 {
-    serializer.serialize_str(&path.to_string_lossy().replace('\\', "/"))
+    serializer.serialize_str(&forward_slashes(&path.to_string_lossy()))
+}
+/// Normalize a path-like string for portable reports.
+pub fn forward_slashes(value: &str) -> Cow<'_, str> {
+    if value.contains('\\') {
+        Cow::Owned(value.replace('\\', "/"))
+    } else {
+        Cow::Borrowed(value)
+    }
 }
 /// Complete scan result.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -165,7 +173,7 @@ pub fn compute_fingerprint(
     normalized_snippet_or_msg: &str,
 ) -> String {
     let mut h = Sha256::new();
-    let portable_file = relative_file.replace('\\', "/");
+    let portable_file = forward_slashes(relative_file);
     for part in [
         crate_name,
         rule_id,

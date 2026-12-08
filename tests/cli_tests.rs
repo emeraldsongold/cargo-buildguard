@@ -225,6 +225,7 @@ fn lockfile_delta_filters_unchanged_and_scans_changed_packages() {
     .expect("old lock");
     let unchanged = bin()
         .current_dir(root)
+        .arg("--offline")
         .arg("--manifest-path")
         .arg(root.join("Cargo.toml"))
         .arg("--diff-lockfile")
@@ -250,6 +251,7 @@ fn lockfile_delta_filters_unchanged_and_scans_changed_packages() {
     .expect("old changed lock");
     let changed = bin()
         .current_dir(root)
+        .arg("--offline")
         .arg("--manifest-path")
         .arg(root.join("Cargo.toml"))
         .arg("--diff-lockfile")

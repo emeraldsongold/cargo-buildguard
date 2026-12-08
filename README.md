@@ -23,7 +23,7 @@ Use `--manifest-path` to select a workspace manifest. `--path` scans a standalon
 | `--config <PATH>` | Read a `buildguard.toml`; otherwise discover one in the current directory. |
 | `--init-config` | Write a commented starter config in the current directory. |
 | `--force` | Replace an existing file when used with `--init-config`. |
-| `--format <human\|json\|sarif>` | Select report format; default `human`. |
+| `--format <human\|json\|sarif\|github\|markdown>` | Select report format; default `human`. |
 | `--output <PATH>` | Write the report to a file. |
 | `--fail-on <critical\|high\|medium\|low\|none>` | Failure threshold; default `high`, overrides config. |
 | `--min-severity <critical\|high\|medium\|low>` | Hide lower severity findings; default `low` (or config policy). |

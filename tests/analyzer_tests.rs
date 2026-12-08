@@ -448,3 +448,159 @@ fn proc_macro_reads_are_high_but_manifest_relative_reads_are_low() {
     assert!(!report.findings.iter().any(|f| f.rule_id == "BG015"
         && f.target_kind == cargo_buildguard::model::TargetKind::BuildScript));
 }
+
+#[test]
+fn string_bindings_are_scoped_and_shadowing_clears_old_values() {
+    let report = scan(
+        r#"
+const GLOBAL_BIN: &str = "curl";
+fn global() { let _ = Command::new(GLOBAL_BIN); }
+fn local() { let bin = "curl"; let _ = Command::new(bin); }
+fn separate() { let _ = Command::new(bin); }
+fn shadowed() { let bin = "curl"; let bin = dynamic_name(); let _ = Command::new(bin); }
+fn outer() { let bin = "curl"; fn inner() { let _ = Command::new(bin); } }
+fn block() { { let bin = "curl"; } let _ = Command::new(bin); }
+"#,
+    );
+    let critical = report
+        .findings
+        .iter()
+        .filter(|f| {
+            f.rule_id == "BG001" && f.severity == cargo_buildguard::model::Severity::Critical
+        })
+        .count();
+    let high = report
+        .findings
+        .iter()
+        .filter(|f| f.rule_id == "BG001" && f.severity == cargo_buildguard::model::Severity::High)
+        .count();
+    assert_eq!(
+        critical, 2,
+        "only global and in-scope local bindings resolve"
+    );
+    assert_eq!(
+        high, 4,
+        "unknown, shadowed, nested-item, and out-of-block names stay unresolved"
+    );
+}
+
+#[test]
+fn inline_directives_only_apply_when_they_are_rust_comments() {
+    let report = scan(concat!(
+        "fn text() { println!(r#\"// buildguard:ignore *\"#); Command::new(\"curl\"); }\n",
+        "/*\n// buildguard:ignore *\n*/\n",
+        "fn real() { Command::new(\"curl\"); }\n",
+        "// buildguard:ignore-next-line BG001\n",
+        "#[allow(unused)]\n",
+        "fn attribute_gap() { Command::new(\"curl\"); }\n",
+    ));
+    let findings = report
+        .findings
+        .iter()
+        .filter(|f| f.rule_id == "BG001")
+        .collect::<Vec<_>>();
+    assert_eq!(findings.len(), 3);
+    assert!(findings.iter().all(|finding| !finding.suppressed));
+}
+
+#[test]
+fn ast_columns_count_unicode_characters_consistently() {
+    let report = scan("fn main() { let café = Command::new(\"curl\"); }\n");
+    let finding = report
+        .findings
+        .iter()
+        .find(|f| f.rule_id == "BG001")
+        .expect("BG001");
+    let line = "fn main() { let café = Command::new(\"curl\"); }";
+    let expected_column = line.chars().position(|ch| ch == 'C').expect("command") + 1;
+    assert_eq!(finding.location.column, expected_column);
+    let close_paren = line.find(");").expect("call end");
+    assert_eq!(
+        finding.location.end_column,
+        line[..close_paren].chars().count() + 2
+    );
+}
+
+#[test]
+fn leading_bom_is_ignored_but_later_feff_is_reported() {
+    let leading = scan("\u{feff}fn main() {}\n");
+    assert!(
+        !leading
+            .findings
+            .iter()
+            .any(|f| f.rule_id == "BG013" || f.rule_id == "BG012")
+    );
+    let embedded = scan("fn main() {}\n\u{feff}\n");
+    let finding = embedded
+        .findings
+        .iter()
+        .find(|f| f.rule_id == "BG013")
+        .expect("non-BOM FEFF");
+    assert_eq!((finding.location.line, finding.location.column), (2, 1));
+}
+
+#[test]
+fn local_module_and_glob_imports_resolve_without_leaking() {
+    let report = scan(
+        r#"
+fn local_import() { use std::process::Command as Runner; Runner::new("curl"); }
+mod nested { use std::process::*; fn call() { Command::new("curl"); } }
+fn unrelated() { Runner::new("curl"); }
+"#,
+    );
+    let findings = report
+        .findings
+        .iter()
+        .filter(|f| f.rule_id == "BG001")
+        .collect::<Vec<_>>();
+    eprintln!(
+        "{:?}",
+        findings
+            .iter()
+            .map(|f| (f.location.line, f.severity, f.snippet.clone()))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        findings
+            .iter()
+            .filter(|f| f.severity == cargo_buildguard::model::Severity::Critical)
+            .count(),
+        2
+    );
+    assert_eq!(
+        findings
+            .iter()
+            .filter(|f| f.severity == cargo_buildguard::model::Severity::High)
+            .count(),
+        0
+    );
+}
+
+#[test]
+fn inline_suppression_handles_crlf_without_persisting_carriage_return() {
+    let report =
+        scan("fn main() { Command::new(\"curl\"); } // buildguard:ignore BG001 -- crlf reason\r\n");
+    let finding = report
+        .findings
+        .iter()
+        .find(|f| f.rule_id == "BG001")
+        .expect("finding");
+    assert!(finding.suppressed);
+    assert_eq!(
+        finding.suppression_reason.as_deref(),
+        Some("inline: crlf reason")
+    );
+}
+
+#[test]
+fn sensitive_path_bindings_are_checked_at_path_join_use() {
+    let report = scan(
+        r#"const CRED: &str = ".ssh/id_rsa"; fn main() { let path = CRED; let _ = PathBuf::from("/home/user").join(path); }"#,
+    );
+    assert!(
+        report
+            .findings
+            .iter()
+            .any(|f| f.rule_id == "BG004" && f.message.contains("binding"))
+    );
+}

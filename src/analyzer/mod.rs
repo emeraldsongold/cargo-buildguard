@@ -16,6 +16,17 @@ pub fn analyze_file(
     version: &str,
     kind: TargetKind,
 ) -> Vec<Finding> {
+    analyze_file_with_suppressions(path, crate_name, version, kind, false)
+}
+
+/// Analyze a Rust file and optionally apply inline directives from the already loaded source.
+pub fn analyze_file_with_suppressions(
+    path: &Path,
+    crate_name: &str,
+    version: &str,
+    kind: TargetKind,
+    inline_ignores: bool,
+) -> Vec<Finding> {
     match fs::metadata(path) {
         Ok(metadata) if metadata.len() > MAX_SOURCE_BYTES => {
             return vec![large_file_finding(path, crate_name, version, kind)];
@@ -61,17 +72,32 @@ pub fn analyze_file(
             )];
         }
     };
-    let mut findings = match syn::parse_file(&source) {
-        Ok(file) => visitor::analyze(&file, &source, path, crate_name, version, kind),
-        Err(e) => vec![parse_finding(
+    analyze_source_with_suppressions(&source, path, crate_name, version, kind, inline_ignores)
+}
+
+/// Analyze already loaded source, allowing discovery to reuse module-walk reads.
+pub fn analyze_source_with_suppressions(
+    source: &str,
+    path: &Path,
+    crate_name: &str,
+    version: &str,
+    kind: TargetKind,
+    inline_ignores: bool,
+) -> Vec<Finding> {
+    let mut findings = match syn::parse_file(source) {
+        Ok(file) => visitor::analyze(&file, source, path, crate_name, version, kind),
+        Err(error) => vec![parse_finding(
             path,
             crate_name,
             version,
             kind,
-            &e.to_string(),
+            &error.to_string(),
         )],
     };
-    findings.extend(unicode_findings(&source, path, crate_name, version, kind));
+    findings.extend(unicode_findings(source, path, crate_name, version, kind));
+    if inline_ignores {
+        suppressions::apply_source(source, &mut findings);
+    }
     findings
 }
 fn unicode_findings(
@@ -82,6 +108,7 @@ fn unicode_findings(
     kind: TargetKind,
 ) -> Vec<Finding> {
     let mut result = Vec::new();
+    let lines = source.lines().collect::<Vec<_>>();
     let mut seen = std::collections::HashSet::new();
     let mut line = 1usize;
     let mut col = 1usize;
@@ -94,7 +121,23 @@ fn unicode_findings(
             || (cp == 0xfeff && byte_offset > 3);
         if suspicious && seen.insert((line, cp)) {
             let msg = format!("suspicious invisible Unicode codepoint U+{cp:04X}");
-            result.push(Finding { rule_id:"BG013".into(), slug:"trojan-source-unicode".into(), severity:Severity::Critical, crate_name:crate_name.into(), crate_version:version.into(), target_kind:kind, location:Location { file:path.to_path_buf(), line, column:col, end_line:line, end_column:col+1 }, message:msg.clone(), snippet:source.lines().nth(line-1).map(str::to_owned), rationale:"Bidirectional controls and invisible formatting characters can disguise source behavior during review.".into(), fingerprint:compute_fingerprint(crate_name,"BG013",&path.display().to_string(),&format!("{line}:{col}:{cp}")), suppressed:false, suppression_reason:None });
+            result.push(Finding {
+                rule_id: "BG013".into(),
+                slug: "trojan-source-unicode".into(),
+                severity: Severity::Critical,
+                crate_name: crate_name.into(),
+                crate_version: version.into(),
+                target_kind: kind,
+                location: Location {
+                    file: path.to_path_buf(), line, column: col, end_line: line, end_column: col + 1,
+                },
+                message: msg.clone(),
+                snippet: lines.get(line - 1).map(|s| (*s).to_owned()),
+                rationale: "Bidirectional controls and invisible formatting characters can disguise source behavior during review.".into(),
+                fingerprint: compute_fingerprint(crate_name, "BG013", &path.display().to_string(), &format!("{line}:{col}:{cp}")),
+                suppressed: false,
+                suppression_reason: None,
+            });
         }
         if ch == '\n' {
             line += 1;

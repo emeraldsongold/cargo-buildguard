@@ -1,6 +1,6 @@
 //! Source discovery for direct path scans and Cargo metadata scans.
 use crate::{
-    analyzer::{analyze_file, manifest::analyze_manifest},
+    analyzer::{analyze_file_with_suppressions, manifest::analyze_manifest},
     model::{Finding, ScannedPackage, TargetKind},
 };
 use cargo_metadata::{Metadata, MetadataCommand, Package, TargetKind as CargoTargetKind};
@@ -34,6 +34,8 @@ pub struct DiscoveryOptions {
     pub build_scripts: bool,
     /// Include procedural macros.
     pub proc_macros: bool,
+    /// Apply inline source suppression directives.
+    pub inline_ignores: bool,
 }
 /// Discovered sources and packages.
 #[derive(Default)]
@@ -65,7 +67,7 @@ pub enum DiscoveryError {
 /// Discover and analyze applicable files.
 pub fn discover(o: &DiscoveryOptions) -> Result<Discovery, DiscoveryError> {
     if let Some(p) = &o.path {
-        return path_scan(p);
+        return path_scan(p, o);
     }
     let mut cmd = MetadataCommand::new();
     if let Some(p) = &o.manifest_path {
@@ -84,16 +86,11 @@ pub fn discover(o: &DiscoveryOptions) -> Result<Discovery, DiscoveryError> {
     let md = cmd.exec()?;
     cargo_scan(&md, o)
 }
-fn path_scan(p: &Path) -> Result<Discovery, DiscoveryError> {
+fn path_scan(p: &Path, o: &DiscoveryOptions) -> Result<Discovery, DiscoveryError> {
     if !p.exists() {
         return Err(DiscoveryError::Missing(p.display().to_string()));
     }
     let mut d = Discovery::default();
-    let root = if p.is_file() {
-        p.parent().unwrap_or_else(|| Path::new("."))
-    } else {
-        p
-    };
     let files: Vec<PathBuf> = if p.is_file() {
         vec![p.to_path_buf()]
     } else {
@@ -121,11 +118,15 @@ fn path_scan(p: &Path) -> Result<Discovery, DiscoveryError> {
         } else {
             d.files += 1;
             let kind = TargetKind::StandaloneFile;
-            d.findings
-                .extend(analyze_file(&file, "standalone", "0", kind));
+            d.findings.extend(analyze_file_with_suppressions(
+                &file,
+                "standalone",
+                "0",
+                kind,
+                o.inline_ignores,
+            ));
         }
     }
-    let _ = root;
     Ok(d)
 }
 fn cargo_scan(md: &Metadata, o: &DiscoveryOptions) -> Result<Discovery, DiscoveryError> {
@@ -178,6 +179,7 @@ fn scan_package(
         .iter()
         .any(|t| t.kind.contains(&CargoTargetKind::ProcMacro));
     let mut files = HashSet::new();
+    let mut source_cache = std::collections::HashMap::new();
     if o.build_scripts {
         if let Some(t) = pkg
             .targets
@@ -186,7 +188,7 @@ fn scan_package(
         {
             let path: PathBuf = t.src_path.clone().into();
             let mut visited = HashSet::new();
-            collect_modules(&path, &root, &mut visited, &mut files);
+            collect_modules(&path, &root, &mut visited, &mut files, &mut source_cache);
             for f in visited {
                 let k = if f == path {
                     TargetKind::BuildScript
@@ -194,8 +196,14 @@ fn scan_package(
                     TargetKind::BuildScriptHelper
                 };
                 d.files += 1;
-                d.findings
-                    .extend(analyze_file(&f, &pkg.name, &pkg.version.to_string(), k));
+                d.findings.extend(analyze_cached_file(
+                    &f,
+                    &pkg.name,
+                    &pkg.version.to_string(),
+                    k,
+                    o.inline_ignores,
+                    &source_cache,
+                ));
             }
         }
     }
@@ -218,11 +226,13 @@ fn scan_package(
                 let f = e.path().to_path_buf();
                 if files.insert(f.clone()) {
                     d.files += 1;
-                    d.findings.extend(analyze_file(
+                    d.findings.extend(analyze_cached_file(
                         &f,
                         &pkg.name,
                         &pkg.version.to_string(),
                         TargetKind::ProcMacro,
+                        o.inline_ignores,
+                        &source_cache,
                     ));
                 }
             }
@@ -237,11 +247,36 @@ fn scan_package(
     ));
     Ok(())
 }
+fn analyze_cached_file(
+    path: &Path,
+    crate_name: &str,
+    version: &str,
+    kind: TargetKind,
+    inline_ignores: bool,
+    source_cache: &std::collections::HashMap<PathBuf, String>,
+) -> Vec<Finding> {
+    let cached = fs::canonicalize(path)
+        .ok()
+        .and_then(|path| source_cache.get(&path));
+    if let Some(source) = cached {
+        crate::analyzer::analyze_source_with_suppressions(
+            source,
+            path,
+            crate_name,
+            version,
+            kind,
+            inline_ignores,
+        )
+    } else {
+        analyze_file_with_suppressions(path, crate_name, version, kind, inline_ignores)
+    }
+}
 fn collect_modules(
     file: &Path,
     root: &Path,
     visited: &mut HashSet<PathBuf>,
     all: &mut HashSet<PathBuf>,
+    source_cache: &mut std::collections::HashMap<PathBuf, String>,
 ) {
     let Ok(c) = fs::canonicalize(file) else {
         return;
@@ -257,7 +292,11 @@ fn collect_modules(
     let Ok(src) = fs::read_to_string(&c) else {
         return;
     };
-    let Ok(ast) = syn::parse_file(&src) else {
+    source_cache.insert(c.clone(), src);
+    let Some(src) = source_cache.get(&c) else {
+        return;
+    };
+    let Ok(ast) = syn::parse_file(src) else {
         return;
     };
     fn mods(items: &[syn::Item], dir: &Path, out: &mut Vec<PathBuf>) {
@@ -278,6 +317,6 @@ fn collect_modules(
     let mut children = Vec::new();
     mods(&ast.items, c.parent().unwrap_or(root), &mut children);
     for child in children {
-        collect_modules(&child, root, visited, all)
+        collect_modules(&child, root, visited, all, source_cache)
     }
 }
