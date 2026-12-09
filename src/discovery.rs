@@ -11,6 +11,7 @@ use std::{
 };
 use thiserror::Error;
 use walkdir::WalkDir;
+
 /// Inputs controlling source discovery.
 #[derive(Clone, Debug, Default)]
 pub struct DiscoveryOptions {

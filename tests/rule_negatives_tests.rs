@@ -27,6 +27,43 @@ fn bg001_rustc_version_probe_is_low() {
         "BG001"
     ));
 }
+
+#[test]
+fn bg001_unwrap_or_else_rustc_probe_is_low() {
+    let source = "fn main(){let rustc=std::env::var_os(\"RUSTC\").unwrap_or_else(|| \"rustc\".into());let mut cmd=std::process::Command::new(rustc);cmd.arg(\"--version\");cmd.output().unwrap();}";
+    assert!(!has_high(source, "BG001"));
+}
+
+#[test]
+fn bg001_traced_wrapper_with_safe_compile_args_is_low() {
+    let source = "fn main(){let wrapper=std::env::var(\"RUSTC_WRAPPER\").unwrap();let target=std::env::var(\"TARGET\").unwrap();let out=std::env::var(\"OUT_DIR\").unwrap();let mut cmd=std::process::Command::new(wrapper);cmd.arg(\"--crate-name=probe\");cmd.arg(\"--crate-type=lib\");cmd.arg(\"--cfg=feature_probe\");cmd.arg(\"--target\");cmd.arg(target);cmd.arg(\"--out-dir\");cmd.arg(out);cmd.output().unwrap();}";
+    assert!(!has_high(source, "BG001"));
+}
+
+#[test]
+fn bg001_dynamic_shell_argument_stays_high() {
+    let source = "fn main(){let wrapper=std::env::var(\"RUSTC_WRAPPER\").unwrap();let shell=std::env::var(\"SHELL\").unwrap();let mut cmd=std::process::Command::new(wrapper);cmd.arg(\"--crate-name=probe\");cmd.arg(shell);cmd.output().unwrap();}";
+    assert!(has_high(source, "BG001"));
+}
+
+#[test]
+fn bg003_dynamic_environment_with_only_compiler_probe_is_low() {
+    let source = "fn main(){let key=std::env::args().next().unwrap();let _=std::env::var(key);std::process::Command::new(\"rustc\").arg(\"--version\").output().unwrap();}";
+    let found = findings(source, TargetKind::BuildScript);
+    assert!(
+        found
+            .iter()
+            .any(|f| f.rule_id == "BG003" && f.severity == cargo_buildguard::Severity::Low),
+        "{found:#?}"
+    );
+    assert!(!has_high(source, "BG003"));
+}
+
+#[test]
+fn bg003_dynamic_environment_with_shell_stays_high() {
+    let source = "fn main(){let key=std::env::args().next().unwrap();let _=std::env::var(key);std::process::Command::new(\"sh\").arg(\"-c\").arg(\"echo $KEY_NAME\").output().unwrap();}";
+    assert!(has_high(source, "BG003"));
+}
 #[test]
 fn bg002_standard_library_without_network_is_clean() {
     assert!(!has_high(

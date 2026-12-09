@@ -6,6 +6,7 @@ mod finding;
 mod literals;
 mod sinks;
 use self::ast_util::*;
+use self::compiler::CommandProbeState;
 use super::{entropy::looks_like_payload, imports::ImportResolver, line_index::LineIndex};
 use crate::model::{Finding, Severity, TargetKind};
 use proc_macro2::Span;
@@ -38,12 +39,28 @@ pub fn analyze(
         bindings: HashMap::new(),
         const_bindings: HashMap::new(),
         out_dir_helpers: HashSet::new(),
+        command_probes: HashMap::new(),
         line_index,
         has_process_or_network_sink,
+        ast_depth: 0,
+        depth_limit_reported: false,
     };
     v.precollect_items(&file.items);
     v.bindings = v.const_bindings.clone();
     v.visit_file(file);
+    let high_sink = v.findings.iter().any(|finding| {
+        matches!(finding.rule_id.as_str(), "BG001" | "BG002") && finding.severity >= Severity::High
+    });
+    if !high_sink {
+        for finding in &mut v.findings {
+            if finding.rule_id == "BG003"
+                && finding.severity == Severity::High
+                && finding.message.ends_with("<dynamic>")
+            {
+                finding.severity = Severity::Low;
+            }
+        }
+    }
     let mut seen = std::collections::HashSet::new();
     v.findings.retain(|f| {
         seen.insert((
@@ -65,9 +82,14 @@ pub(super) struct Detector<'a> {
     pub(super) bindings: HashMap<String, String>,
     pub(super) const_bindings: HashMap<String, String>,
     pub(super) out_dir_helpers: HashSet<String>,
+    command_probes: HashMap<String, CommandProbeState>,
     pub(super) line_index: &'a LineIndex<'a>,
     pub(super) has_process_or_network_sink: bool,
+    ast_depth: usize,
+    depth_limit_reported: bool,
 }
+
+const MAX_AST_DEPTH: usize = 64;
 
 impl Detector<'_> {
     fn with_function_scope(&mut self, f: impl FnOnce(&mut Self)) {
@@ -160,6 +182,23 @@ impl Detector<'_> {
 }
 
 impl<'ast> Visit<'ast> for Detector<'_> {
+    fn visit_expr(&mut self, node: &'ast syn::Expr) {
+        if self.ast_depth >= MAX_AST_DEPTH {
+            if !self.depth_limit_reported {
+                self.depth_limit_reported = true;
+                self.add(
+                    "BG012",
+                    Severity::Low,
+                    node.span(),
+                    "AST nesting limit reached; deeper expressions were skipped".into(),
+                );
+            }
+            return;
+        }
+        self.ast_depth += 1;
+        visit::visit_expr(self, node);
+        self.ast_depth -= 1;
+    }
     fn visit_expr_call(&mut self, node: &'ast syn::ExprCall) {
         self.check_expr_call(node);
         visit::visit_expr_call(self, node);
@@ -168,6 +207,7 @@ impl<'ast> Visit<'ast> for Detector<'_> {
         self.check_expr_method_call(node);
         visit::visit_expr_method_call(self, node);
         self.lower_compiler_probe(node);
+        self.observe_command_method(node);
     }
     fn visit_expr_lit(&mut self, node: &'ast syn::ExprLit) {
         self.check_expr_lit(node);
@@ -224,6 +264,20 @@ impl<'ast> Visit<'ast> for Detector<'_> {
         }
     }
 
+    fn visit_expr_for_loop(&mut self, node: &'ast syn::ExprForLoop) {
+        let value = self.expr_value(&node.expr);
+        let previous = self.bindings.clone();
+        if let Some(value) = value {
+            let mut names = Vec::new();
+            collect_pattern_names(&node.pat, &mut names);
+            for name in names {
+                self.bindings.insert(name, value.clone());
+            }
+        }
+        visit::visit_expr_for_loop(self, node);
+        self.bindings = previous;
+    }
+
     fn visit_local(&mut self, n: &'ast syn::Local) {
         let binding = if let syn::Pat::Ident(pat) = &n.pat {
             Some((
@@ -240,10 +294,18 @@ impl<'ast> Visit<'ast> for Detector<'_> {
                 self.bindings.insert(name, value);
             }
         }
+        if let syn::Pat::Ident(pattern) = &n.pat {
+            let name = pattern.ident.to_string();
+            self.command_probes.remove(&name);
+            if let Some(initializer) = &n.init {
+                self.register_command_probe(&name, &initializer.expr);
+            }
+        }
     }
     fn visit_block(&mut self, n: &'ast syn::Block) {
         let saved_bindings = self.bindings.clone();
         let saved_imports = self.imports.clone();
+        let saved_commands = self.command_probes.clone();
         for stmt in &n.stmts {
             if let syn::Stmt::Item(syn::Item::Use(item)) = stmt {
                 self.add_use(item);
@@ -252,6 +314,7 @@ impl<'ast> Visit<'ast> for Detector<'_> {
         visit::visit_block(self, n);
         self.bindings = saved_bindings;
         self.imports = saved_imports;
+        self.command_probes = saved_commands;
     }
     fn visit_item_use(&mut self, n: &'ast syn::ItemUse) {
         self.add_use(n);

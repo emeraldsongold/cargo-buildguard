@@ -22,6 +22,27 @@ fn deeply_nested_blocks_and_macros_do_not_panic() {
     let nested = format!("{}0{}", "fn main(){".repeat(32), "}".repeat(32));
     analyze(&nested);
 }
+
+#[test]
+fn eighty_nested_blocks_are_parsed_and_analysis_is_depth_limited() {
+    let nested = format!("fn main(){{{}0{}}}", "{".repeat(80), "}".repeat(80));
+    let findings = std::thread::Builder::new()
+        .stack_size(8 * 1024 * 1024)
+        .spawn(move || {
+            analyze_source_with_suppressions(
+                &nested,
+                Path::new("stress.rs"),
+                "stress",
+                "0.1.0",
+                TargetKind::BuildScript,
+                true,
+            )
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+    assert!(findings.iter().any(|finding| finding.rule_id == "BG012"));
+}
 #[test]
 fn empty_source_does_not_panic() {
     analyze("");
