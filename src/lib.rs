@@ -82,9 +82,6 @@ pub enum BuildguardError {
 }
 /// Analyze sources selected by the options and return a report.
 pub fn run_scan(options: &ScanOptions) -> Result<ScanReport, BuildguardError> {
-    if options.diff_lockfile.is_some() && options.diff_git.is_some() {
-        return Err(crate::diff::DiffError::ConflictingModes.into());
-    }
     let cfg = if let Some(p) = &options.config {
         load_config(p)?
     } else if PathBuf::from("buildguard.toml").exists() {
@@ -92,7 +89,29 @@ pub fn run_scan(options: &ScanOptions) -> Result<ScanReport, BuildguardError> {
     } else {
         Config::default()
     };
-    let mut d = discover(&DiscoveryOptions {
+    run_scan_with_config(options, &cfg)
+}
+
+/// Analyze sources using a configuration already loaded by the caller.
+pub fn run_scan_with_config(
+    options: &ScanOptions,
+    cfg: &Config,
+) -> Result<ScanReport, BuildguardError> {
+    if options.diff_lockfile.is_some() && options.diff_git.is_some() {
+        return Err(crate::diff::DiffError::ConflictingModes.into());
+    }
+    let mut discovery = discover_targets(options, cfg)?;
+    let diff_filter = apply_diff_filter(options, &mut discovery)?;
+    normalize_report_paths(&mut discovery, options);
+    let findings = post_process_findings(options, cfg, std::mem::take(&mut discovery.findings))?;
+    assemble_report(discovery, findings, diff_filter)
+}
+
+fn discover_targets(
+    options: &ScanOptions,
+    cfg: &Config,
+) -> Result<discovery::Discovery, BuildguardError> {
+    Ok(discover(&DiscoveryOptions {
         path: options.path.clone(),
         manifest_path: options.manifest_path.clone(),
         offline: options.offline,
@@ -104,8 +123,14 @@ pub fn run_scan(options: &ScanOptions) -> Result<ScanReport, BuildguardError> {
         build_scripts: options.scan_build_scripts && cfg.policy.scan_build_scripts,
         proc_macros: options.scan_proc_macros && cfg.policy.scan_proc_macros,
         inline_ignores: !options.no_inline_ignores,
-    })?;
-    let diff_filter = if options.diff_lockfile.is_some() || options.diff_git.is_some() {
+    })?)
+}
+
+fn apply_diff_filter(
+    options: &ScanOptions,
+    discovery: &mut discovery::Discovery,
+) -> Result<Option<String>, BuildguardError> {
+    if options.diff_lockfile.is_some() || options.diff_git.is_some() {
         let old = crate::diff::previous_packages(options, options.manifest_path.as_deref())?;
         let current_path = options
             .manifest_path
@@ -114,11 +139,13 @@ pub fn run_scan(options: &ScanOptions) -> Result<ScanReport, BuildguardError> {
         let current_lock = find_current_lockfile(current_path);
         let current = crate::diff::read_packages(&current_lock)?;
         let changed: std::collections::HashSet<_> = current.difference(&old).cloned().collect();
-        d.findings
+        discovery
+            .findings
             .retain(|f| changed.contains(&(f.crate_name.clone(), f.crate_version.clone())));
-        d.packages
+        discovery
+            .packages
             .retain(|p| changed.contains(&(p.name.clone(), p.version.clone())));
-        Some(format!(
+        Ok(Some(format!(
             "new or version-changed packages vs {} ({} package(s))",
             if options.diff_git.is_some() {
                 options.diff_git.as_deref().unwrap_or("")
@@ -129,13 +156,18 @@ pub fn run_scan(options: &ScanOptions) -> Result<ScanReport, BuildguardError> {
                     .map_or("lockfile", |p| p.to_str().unwrap_or("lockfile"))
             },
             changed.len()
-        ))
+        )))
     } else {
-        None
-    };
-    normalize_report_paths(&mut d, options);
+        Ok(None)
+    }
+}
+
+fn post_process_findings(
+    options: &ScanOptions,
+    cfg: &Config,
+    mut findings: Vec<Finding>,
+) -> Result<Vec<Finding>, BuildguardError> {
     let allowlist = cfg.allow.iter().map(CompiledAllow::new).collect::<Vec<_>>();
-    let mut findings = d.findings;
     findings.retain(|f| !cfg.policy.disabled_rules.iter().any(|r| r == &f.rule_id));
     for finding in &mut findings {
         if let Some(allow) = allowlist.iter().find(|allow| allow.matches(finding)) {
@@ -149,8 +181,13 @@ pub fn run_scan(options: &ScanOptions) -> Result<ScanReport, BuildguardError> {
         .map(Baseline::read)
         .transpose()?;
     if let Some(b) = baseline {
+        let fingerprints = b
+            .entries
+            .iter()
+            .map(|entry| entry.fingerprint.as_str())
+            .collect::<std::collections::HashSet<_>>();
         for f in &mut findings {
-            if b.entries.iter().any(|e| e.fingerprint == f.fingerprint) {
+            if fingerprints.contains(f.fingerprint.as_str()) {
                 f.suppressed = true;
                 f.suppression_reason = Some("baseline".into())
             }
@@ -173,6 +210,14 @@ pub fn run_scan(options: &ScanOptions) -> Result<ScanReport, BuildguardError> {
         }
         .write(path)?
     }
+    Ok(findings)
+}
+
+fn assemble_report(
+    discovery: discovery::Discovery,
+    findings: Vec<Finding>,
+    diff_filter: Option<String>,
+) -> Result<ScanReport, BuildguardError> {
     let mut summary = ScanSummary::default();
     for f in &findings {
         match f.severity {
@@ -189,8 +234,8 @@ pub fn run_scan(options: &ScanOptions) -> Result<ScanReport, BuildguardError> {
         schema_version: "1.0".into(),
         diff_filter,
         tool_version: env!("CARGO_PKG_VERSION").into(),
-        scanned_packages: d.packages,
-        scanned_files: d.files,
+        scanned_packages: discovery.packages,
+        scanned_files: discovery.files,
         findings,
         summary,
     })
@@ -265,7 +310,7 @@ fn relative_portable_path(
         );
     };
     let relative = relative.to_path_buf();
-    let text = model::forward_slashes(&relative.to_string_lossy()).into_owned();
+    let text = model::normalize_display_path(&relative, None);
     if text.starts_with('/') || text.as_bytes().get(1) == Some(&b':') {
         format!(
             "external/{crate_name}/{}",

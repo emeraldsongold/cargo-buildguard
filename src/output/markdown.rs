@@ -1,5 +1,5 @@
 //! GitHub-flavored Markdown report.
-use crate::model::{ScanReport, forward_slashes};
+use crate::model::{ScanReport, normalize_display_path};
 pub fn render(report: &ScanReport, failed: bool) -> String {
     let mut out = String::new();
     out.push_str(if failed {
@@ -18,7 +18,7 @@ pub fn render(report: &ScanReport, failed: bool) -> String {
     for f in report.findings.iter().filter(|f| !f.suppressed) {
         let loc = format!(
             "{}:{}:{}",
-            forward_slashes(&f.location.file.to_string_lossy()),
+            normalize_display_path(&f.location.file, None),
             f.location.line,
             f.location.column
         );

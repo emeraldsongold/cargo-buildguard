@@ -1,5 +1,5 @@
 //! GitHub Actions workflow command annotations.
-use crate::model::{Finding, ScanReport, Severity, forward_slashes};
+use crate::model::{Finding, ScanReport, normalize_display_path};
 pub fn render(report: &ScanReport) -> String {
     report
         .findings
@@ -21,13 +21,8 @@ pub fn escape_property(s: &str) -> String {
         .replace(',', "%2C")
 }
 fn annotation(f: &Finding) -> String {
-    let level = match f.severity {
-        Severity::Critical | Severity::High => "error",
-        Severity::Medium => "warning",
-        Severity::Low => "notice",
-    };
-    let raw_file = f.location.file.to_string_lossy();
-    let file = forward_slashes(&raw_file);
+    let level = f.severity.github_level();
+    let file = normalize_display_path(&f.location.file, None);
     format!(
         "::{level} file={},line={},col={},endLine={},endColumn={},title={} ({})::{}\n",
         escape_property(&file),

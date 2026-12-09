@@ -16,6 +16,33 @@ pub enum Severity {
     /// Immediate or severe risk.
     Critical,
 }
+impl Severity {
+    /// Canonical SARIF result level.
+    pub const fn sarif_level(self) -> &'static str {
+        match self {
+            Self::Critical | Self::High => "error",
+            Self::Medium => "warning",
+            Self::Low => "note",
+        }
+    }
+    /// Canonical GitHub annotation level.
+    pub const fn github_level(self) -> &'static str {
+        match self {
+            Self::Critical | Self::High => "error",
+            Self::Medium => "warning",
+            Self::Low => "notice",
+        }
+    }
+    /// Canonical uppercase human label.
+    pub const fn human_label(self) -> &'static str {
+        match self {
+            Self::Critical => "CRITICAL",
+            Self::High => "HIGH",
+            Self::Medium => "MEDIUM",
+            Self::Low => "LOW",
+        }
+    }
+}
 impl fmt::Display for Severity {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
@@ -135,7 +162,7 @@ fn serialize_path_forward_slashes<S>(
 where
     S: serde::Serializer,
 {
-    serializer.serialize_str(&forward_slashes(&path.to_string_lossy()))
+    serializer.serialize_str(&normalize_display_path(path, None))
 }
 /// Normalize a path-like string for portable reports.
 pub fn forward_slashes(value: &str) -> Cow<'_, str> {
@@ -144,6 +171,13 @@ pub fn forward_slashes(value: &str) -> Cow<'_, str> {
     } else {
         Cow::Borrowed(value)
     }
+}
+/// Normalize a display path to workspace-relative forward-slash form when possible.
+pub fn normalize_display_path(path: &std::path::Path, root: Option<&std::path::Path>) -> String {
+    let path = root
+        .and_then(|root| path.strip_prefix(root).ok())
+        .unwrap_or(path);
+    forward_slashes(&path.to_string_lossy()).into_owned()
 }
 /// Complete scan result.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -183,8 +217,12 @@ pub fn compute_fingerprint(
         h.update(part.as_bytes());
         h.update([0]);
     }
-    h.finalize()[..16]
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut encoded = [0; 32];
+    for (index, byte) in h.finalize()[..16].iter().copied().enumerate() {
+        encoded[index * 2] = HEX[(byte >> 4) as usize];
+        encoded[index * 2 + 1] = HEX[(byte & 0x0f) as usize];
+    }
+    // All bytes come from the ASCII hex table.
+    String::from_utf8(encoded.to_vec()).expect("hex output is valid UTF-8")
 }

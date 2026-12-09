@@ -188,7 +188,14 @@ fn scan_package(
         {
             let path: PathBuf = t.src_path.clone().into();
             let mut visited = HashSet::new();
-            collect_modules(&path, &root, &mut visited, &mut files, &mut source_cache);
+            let canonical_root = fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
+            collect_modules(
+                &path,
+                &canonical_root,
+                &mut visited,
+                &mut files,
+                &mut source_cache,
+            );
             for f in visited {
                 let k = if f == path {
                     TargetKind::BuildScript
@@ -253,19 +260,30 @@ fn analyze_cached_file(
     version: &str,
     kind: TargetKind,
     inline_ignores: bool,
-    source_cache: &std::collections::HashMap<PathBuf, String>,
+    source_cache: &std::collections::HashMap<PathBuf, (String, Result<syn::File, String>)>,
 ) -> Vec<Finding> {
     let cached = fs::canonicalize(path)
         .ok()
         .and_then(|path| source_cache.get(&path));
-    if let Some(source) = cached {
-        crate::analyzer::analyze_source_with_suppressions(
+    if let Some((source, Ok(ast))) = cached {
+        crate::analyzer::analyze_parsed_source(
+            source,
+            ast,
+            path,
+            crate_name,
+            version,
+            kind,
+            inline_ignores,
+        )
+    } else if let Some((source, Err(message))) = cached {
+        crate::analyzer::analyze_parse_error(
             source,
             path,
             crate_name,
             version,
             kind,
             inline_ignores,
+            message,
         )
     } else {
         analyze_file_with_suppressions(path, crate_name, version, kind, inline_ignores)
@@ -276,13 +294,12 @@ fn collect_modules(
     root: &Path,
     visited: &mut HashSet<PathBuf>,
     all: &mut HashSet<PathBuf>,
-    source_cache: &mut std::collections::HashMap<PathBuf, String>,
+    source_cache: &mut std::collections::HashMap<PathBuf, (String, Result<syn::File, String>)>,
 ) {
     let Ok(c) = fs::canonicalize(file) else {
         return;
     };
-    let canonical_root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
-    if !c.starts_with(canonical_root) || !visited.insert(c.clone()) {
+    if !c.starts_with(root) || !visited.insert(c.clone()) {
         return;
     }
     all.insert(c.clone());
@@ -292,13 +309,8 @@ fn collect_modules(
     let Ok(src) = fs::read_to_string(&c) else {
         return;
     };
-    source_cache.insert(c.clone(), src);
-    let Some(src) = source_cache.get(&c) else {
-        return;
-    };
-    let Ok(ast) = syn::parse_file(src) else {
-        return;
-    };
+    let ast = syn::parse_file(&src).map_err(|error| error.to_string());
+    source_cache.insert(c.clone(), (src, ast));
     fn mods(items: &[syn::Item], dir: &Path, out: &mut Vec<PathBuf>) {
         for i in items {
             if let syn::Item::Mod(m) = i {
@@ -315,7 +327,9 @@ fn collect_modules(
         }
     }
     let mut children = Vec::new();
-    mods(&ast.items, c.parent().unwrap_or(root), &mut children);
+    if let Some((_, Ok(ast))) = source_cache.get(&c) {
+        mods(&ast.items, c.parent().unwrap_or(root), &mut children);
+    }
     for child in children {
         collect_modules(&child, root, visited, all, source_cache)
     }

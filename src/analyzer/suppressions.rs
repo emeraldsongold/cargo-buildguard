@@ -1,5 +1,6 @@
 //! Inline source suppression directives.
 use crate::model::Finding;
+use std::collections::HashMap;
 
 #[derive(Debug)]
 struct Directive<'a> {
@@ -11,23 +12,29 @@ struct Directive<'a> {
 
 /// Apply source directives without rereading the source file.
 pub fn apply_source(source: &str, findings: &mut [Finding]) {
-    let directives = line_comments(source)
-        .into_iter()
-        .filter_map(|(line, comment)| parse_comment(comment, line))
-        .collect::<Vec<_>>();
-    for finding in findings {
-        if let Some(directive) = directives.iter().find(|directive| {
-            let target_line = if directive.next_line {
+    let mut directives = HashMap::<usize, Vec<Directive<'_>>>::new();
+    for (line, comment) in line_comments(source) {
+        if let Some(directive) = parse_comment(comment, line) {
+            let target = if directive.next_line {
                 directive.line + 1
             } else {
                 directive.line
             };
-            target_line == finding.location.line
-                && directive
-                    .ids
-                    .iter()
-                    .any(|id| *id == "*" || id.eq_ignore_ascii_case(&finding.rule_id))
-        }) {
+            directives.entry(target).or_default().push(directive);
+        }
+    }
+    for finding in findings {
+        if let Some(directive) = directives
+            .get(&finding.location.line)
+            .and_then(|directives| {
+                directives.iter().find(|directive| {
+                    directive
+                        .ids
+                        .iter()
+                        .any(|id| *id == "*" || id.eq_ignore_ascii_case(&finding.rule_id))
+                })
+            })
+        {
             finding.suppressed = true;
             finding.suppression_reason = Some(directive.reason.map_or_else(
                 || "inline suppression".into(),

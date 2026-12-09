@@ -4,7 +4,7 @@ use cargo_buildguard::{
     cli::{Cli, Format},
     model::Severity,
     output::{github, human, json, markdown, sarif},
-    run_scan,
+    run_scan_with_config,
 };
 use clap::Parser;
 use std::{fs, io::Write, path::PathBuf, str::FromStr};
@@ -88,31 +88,28 @@ fn run() -> i32 {
         diff_lockfile: cli.diff_lockfile,
         diff_git: cli.diff_git,
     };
-    let mut report = match run_scan(&opts) {
-        Ok(r) => r,
-        Err(e) => {
-            eprintln!("{e}");
-            return 2;
-        }
-    };
     let config_path = cli.config.clone().or_else(|| {
         let p = PathBuf::from("buildguard.toml");
         p.exists().then_some(p)
     });
     let loaded_config = match config_path {
         Some(path) => match cargo_buildguard::config::load_config(&path) {
-            Ok(c) => Some(c),
+            Ok(c) => c,
             Err(e) => {
                 eprintln!("{e}");
                 return 2;
             }
         },
-        None => None,
+        None => cargo_buildguard::Config::default(),
     };
-    let configured = loaded_config
-        .as_ref()
-        .map(|c| c.policy.fail_on)
-        .unwrap_or(Some(Severity::High));
+    let mut report = match run_scan_with_config(&opts, &loaded_config) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("{e}");
+            return 2;
+        }
+    };
+    let configured = loaded_config.policy.fail_on;
     let threshold = if cli.fail_on.is_some() {
         fail
     } else {
@@ -128,7 +125,7 @@ fn run() -> i32 {
         .min_severity
         .as_deref()
         .and_then(|s| Severity::from_str(s).ok())
-        .or_else(|| loaded_config.as_ref().map(|c| c.policy.min_severity))
+        .or(Some(loaded_config.policy.min_severity))
         .unwrap_or(Severity::Low);
     report
         .findings

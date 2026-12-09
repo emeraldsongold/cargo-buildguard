@@ -89,6 +89,12 @@ pub enum ConfigError {
     /// Invalid TOML.
     #[error("invalid config: {0}")]
     Parse(#[from] toml::de::Error),
+    /// An allowlist glob has invalid syntax.
+    #[error("invalid allowlist glob {pattern:?}: {message}")]
+    InvalidGlob { pattern: String, message: String },
+    /// A policy refers to a rule ID not supported by this version.
+    #[error("unknown rule ID in configuration: {0}")]
+    UnknownRule(String),
 }
 /// Read and parse a configuration file.
 pub fn load_config(path: &Path) -> Result<Config, ConfigError> {
@@ -96,7 +102,48 @@ pub fn load_config(path: &Path) -> Result<Config, ConfigError> {
         path: path.display().to_string(),
         source,
     })?;
-    Ok(toml::from_str(&s)?)
+    let config: Config = toml::from_str(&s)?;
+    validate_config(&config)?;
+    Ok(config)
+}
+
+fn validate_config(config: &Config) -> Result<(), ConfigError> {
+    for allow in &config.allow {
+        validate_glob(&allow.crate_pattern)?;
+        if let Some(version) = &allow.version {
+            validate_glob(version)?;
+        }
+        if let Some(path) = &allow.path {
+            validate_glob(path)?;
+        }
+        for rule in &allow.rules {
+            if rule != "*"
+                && !crate::rules::RULES
+                    .iter()
+                    .any(|known| known.id.eq_ignore_ascii_case(rule))
+            {
+                return Err(ConfigError::UnknownRule(rule.clone()));
+            }
+        }
+    }
+    for rule in &config.policy.disabled_rules {
+        if !crate::rules::RULES
+            .iter()
+            .any(|known| known.id.eq_ignore_ascii_case(rule))
+        {
+            return Err(ConfigError::UnknownRule(rule.clone()));
+        }
+    }
+    Ok(())
+}
+
+fn validate_glob(pattern: &str) -> Result<(), ConfigError> {
+    globset::Glob::new(pattern)
+        .map(|_| ())
+        .map_err(|error| ConfigError::InvalidGlob {
+            pattern: pattern.into(),
+            message: error.to_string(),
+        })
 }
 /// Return a commented starter configuration.
 pub fn starter_config_toml() -> String {

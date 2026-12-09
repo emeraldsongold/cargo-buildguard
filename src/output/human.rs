@@ -14,19 +14,14 @@ pub fn render(r: &ScanReport, color: ColorMode) -> String {
         }
     };
     let mut s = String::new();
-    let mut names = std::collections::BTreeMap::<String, Vec<_>>::new();
+    let mut names = std::collections::BTreeMap::<&str, Vec<_>>::new();
     for f in &r.findings {
-        names.entry(f.crate_name.clone()).or_default().push(f)
+        names.entry(&f.crate_name).or_default().push(f)
     }
     for (name, findings) in names {
         s.push_str(&format!("\n{name}\n"));
         for f in findings {
-            let badge = match f.severity {
-                Severity::Critical => "CRITICAL",
-                Severity::High => "HIGH",
-                Severity::Medium => "MEDIUM",
-                Severity::Low => "LOW",
-            };
+            let badge = f.severity.human_label();
             let color_code = match f.severity {
                 Severity::Critical | Severity::High => "31",
                 Severity::Medium => "33",
